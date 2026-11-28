@@ -246,6 +246,25 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_set_speculation(opqc_sycl_mldsa 
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_sign_stats(const opqc_sycl_mldsa *ctx, size_t *rounds,
                                                            size_t *attempts);
 
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+/* Experiments (a build with OPENPQC_PERF_EXPERIMENTS): the kernels of the context's later calls, a sum of
+ *   1  stages that need nothing of each other share a launch (KeyGen 4 launches for 5; Verify 3 for 5; Sign 2
+ *      for 4 before its rounds), in the launches of a size at which that gained where it was measured: of up to
+ *      16 operations per compute unit of the device; Verify of 4 signatures or more only together with 2
+ *   2  Verify unpacks the hints (in launches of 4 signatures or more), and Verify and Sign's rounds sample c (of
+ *      48 work-items or more), in the same passes for every input and in registers, so that the work-items of
+ *      a warp stay in step
+ * and 0 for the library's kernels. On GPU devices only: a context on another device keeps the library's kernels,
+ * and the call still returns 0. ball_bytes: the bytes of H's output that SampleInBall may take in those passes
+ * before it starts again with the scheme's function, at most 128; 0 for 128. Fewer make inputs take that way
+ * that otherwise never do: for tests. A new context starts with the value of OPENPQC_MLDSA_SYCL_EXPERIMENT in
+ * the environment (0 to 3; the process says so once on stderr), with 0 without it; create's self-test then runs
+ * on that variant, and KeyGen's pair-wise consistency test keeps the library's kernels. Every variant gives the
+ * same bytes. Returns 0, or -1 for NULL, another variant or more than 128 bytes. */
+OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa *ctx, unsigned variant,
+                                                               unsigned ball_bytes);
+#endif
+
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_keypair_derand(opqc_sycl_mldsa *ctx, uint8_t *pk, uint8_t *sk,
                                                                const uint8_t *seeds, size_t n);
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_keypair(opqc_sycl_mldsa *ctx, uint8_t *pk, uint8_t *sk, size_t n);

@@ -1504,6 +1504,9 @@ states the contract):
   `opqc_sycl_mldsa_free` does not wipe.
 - The throughput figures of the README, and those of the Summary, were measured before these changes and not again;
   the costs of the zeroizations and of `sync`'s command are given above.
+- Experiment builds (`OPENPQC_PERF_EXPERIMENTS`) hold two variants of the backend, measured on one other machine:
+  launches shared by stages that need nothing of each other, and the hints and the challenge in the same passes
+  for every input (`src/ML/DSA/README.md`, Experiments).
 
 ### 10.4 FN-DSA
 

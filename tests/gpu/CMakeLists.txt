@@ -88,8 +88,9 @@ if(OPENPQC_HAVE_SYCL)
             set_tests_properties(mlkem_sycl_variant${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800
                                  ENVIRONMENT OPENPQC_MLKEM_SYCL_EXPERIMENT=${variant})
         endforeach()
-        add_test(NAME gpu_api_variant3 COMMAND test_gpu_api)   # also on SLH-DSA's (below)
-        set(_openpqc_variant3 OPENPQC_MLKEM_SYCL_EXPERIMENT=3 OPENPQC_SLHDSA_SYCL_EXPERIMENT=3)
+        add_test(NAME gpu_api_variant3 COMMAND test_gpu_api)   # also on ML-DSA's and SLH-DSA's (below)
+        set(_openpqc_variant3 OPENPQC_MLKEM_SYCL_EXPERIMENT=3 OPENPQC_MLDSA_SYCL_EXPERIMENT=3
+                              OPENPQC_SLHDSA_SYCL_EXPERIMENT=3)
         set_tests_properties(gpu_api_variant3 PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 3600
                              ENVIRONMENT "${_openpqc_variant3}")
         if(OPENPQC_BUILD_BENCHMARKS)   # the program is built with the benchmarks
@@ -130,6 +131,33 @@ if(OPENPQC_HAVE_SYCL)
         add_test(NAME mldsa_sycl_faults${variant} COMMAND ${target})
         set_tests_properties(mldsa_sycl_faults${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800)
     endforeach()
+
+    # A build with OPENPQC_PERF_EXPERIMENTS: the same test once more on each variant (stages that share a launch;
+    # the hints and c in the same passes for every input; both), which a new context then starts with
+    # (OPENPQC_MLDSA_SYCL_EXPERIMENT; the process says so on stderr), create's self-test included.
+    # mldsa_sycl_in_step: the two functions of variant 2 against the scheme's on the host, for millions of well-formed
+    # and malformed hints and of c~ (no device). mldsa_sycl_variants: every variant against the library's kernels
+    # byte for byte, for calls of 1 to 4096 operations with a refused key and changed signatures among them, the
+    # hints changed in six ways (bench/gpu/exp_mldsa_launch_sycl.cpp, "check"). The white-box tests above compile
+    # the backend without the variants: none runs with injected faults, and KeyGen's pair-wise consistency test keeps
+    # the library's kernels.
+    if(OPENPQC_PERF_EXPERIMENTS)
+        foreach(variant IN ITEMS 1 2 3)
+            add_test(NAME mldsa_sycl_variant${variant} COMMAND test_mldsa_sycl 200)
+            set_tests_properties(mldsa_sycl_variant${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800
+                                 ENVIRONMENT OPENPQC_MLDSA_SYCL_EXPERIMENT=${variant})
+        endforeach()
+        add_executable(test_mldsa_sycl_in_step test_mldsa_sycl_in_step.cpp)
+        target_include_directories(test_mldsa_sycl_in_step PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        target_link_libraries(test_mldsa_sycl_in_step PRIVATE openpqc_core)
+        target_compile_features(test_mldsa_sycl_in_step PRIVATE cxx_std_20)
+        add_test(NAME mldsa_sycl_in_step COMMAND test_mldsa_sycl_in_step)
+        set_tests_properties(mldsa_sycl_in_step PROPERTIES LABELS gpu TIMEOUT 1800)
+        if(OPENPQC_BUILD_BENCHMARKS)   # the program is built with the benchmarks
+            add_test(NAME mldsa_sycl_variants COMMAND exp_mldsa_launch_sycl check 4096)
+            set_tests_properties(mldsa_sycl_variants PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800)
+        endif()
+    endif()
 
     # SLH-DSA: all twelve parameter sets (those of OPENPQC_SLHDSA_SYCL_SETS in a development build) on every
     # device; the CPU computes the expected values once per set, in threads (about 6 minutes in all). Measured on

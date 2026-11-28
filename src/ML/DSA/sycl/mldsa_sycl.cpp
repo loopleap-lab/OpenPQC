@@ -37,6 +37,11 @@
 
 #include <algorithm>
 #include <array>
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -64,6 +69,9 @@
 #include "ML/DSA/scheme/encoding.hpp"
 #include "ML/DSA/scheme/mldsa_internal.hpp"
 #include "ML/DSA/scheme/parameter_sets.hpp"
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+#include "ML/DSA/sycl/mldsa_sycl_in_step.hpp"
+#endif
 #if OPQC_MLDSA_SYCL_SELF_TEST
 #include "ML/DSA/sycl/mldsa_sycl_self_test.hpp"
 #endif
@@ -195,6 +203,34 @@ void for_each_item(sycl::queue& q, std::size_t n, F f) {
 template <class F>
 void for_each_team(sycl::queue& q, std::size_t n, F f) {
     openpqc::gpu::for_each_team<std::uint32_t, TEAM, TEAMS>(q, n, BATCH * MLDSA_N, f);
+}
+
+// The work of a stage, apart from its launch: f(i) for every i < n (Items, a hashing stage) or f(team) for n
+// teams (Teams, an arithmetic stage). The stages that need nothing of each other hand theirs out as
+// <stage>_work, so that they can be launched each on its own (launch, as the library does) or several in one
+// launch (experiment::together, in a build with OPENPQC_PERF_EXPERIMENTS).
+template <class F>
+struct Items {
+    std::size_t n;
+    F f;
+};
+template <class F>
+Items(std::size_t, F) -> Items<F>;
+template <class F>
+struct Teams {
+    std::size_t n;
+    F f;
+};
+template <class F>
+Teams(std::size_t, F) -> Teams<F>;
+
+template <class F>
+void launch(sycl::queue& q, const Items<F>& work) {
+    for_each_item(q, work.n, work.f);
+}
+template <class F>
+void launch(sycl::queue& q, const Teams<F>& work) {
+    for_each_team(q, work.n, work.f);
 }
 
 // OR and sum over the team, and the clearing of local memory before the kernel ends
@@ -485,10 +521,9 @@ void keygen_seed(sycl::queue& q, const Workspace& ws, const std::uint8_t* xi, st
 // A^[r, s] <- RejNTTPoly(rho || IntegerToBytes(s, 1) || IntegerToBytes(r, 1)) (Algorithm 32;
 // Algorithm 30), one work-item per entry; rho is the first 32 bytes at rho_base + op * rho_stride
 template <class P>
-void expand_a(sycl::queue& q, const std::uint8_t* rho_base, std::size_t rho_stride, std::uint32_t* matrix,
-              std::size_t n) {
+auto expand_a_work(const std::uint8_t* rho_base, std::size_t rho_stride, std::uint32_t* matrix, std::size_t n) {
     constexpr unsigned k = P::k, l = P::l;
-    for_each_item(q, n * k * l, [=](std::size_t t) {
+    return Items{n * k * l, [=](std::size_t t) {
         const std::size_t op = t / (k * l);
         const unsigned e = static_cast<unsigned>(t % (k * l)), r = e / l, s_index = e % l;
         const std::uint8_t* rho = rho_base + op * rho_stride;
@@ -511,7 +546,12 @@ void expand_a(sycl::queue& q, const std::uint8_t* rho_base, std::size_t rho_stri
             if (out.count == MLDSA_N) break;
             opqc_keccak_f1600(s);   // the next block of G's output
         }
-    });
+    }};
+}
+template <class P>
+void expand_a(sycl::queue& q, const std::uint8_t* rho_base, std::size_t rho_stride, std::uint32_t* matrix,
+              std::size_t n) {
+    launch(q, expand_a_work<P>(rho_base, rho_stride, matrix, n));
 }
 
 // KeyGen: s1[r] <- RejBoundedPoly(rho' || IntegerToBytes(r, 2)) for r < l and
@@ -525,11 +565,11 @@ inline std::uint8_t* s_bytes(std::uint32_t* secrets, std::size_t op) {
 }
 
 template <class P>
-void expand_s(sycl::queue& q, const Workspace& ws, std::size_t n) {
+auto expand_s_work(const Workspace& ws, std::size_t n) {
     constexpr unsigned polys = P::l + P::k;
     const std::uint8_t* seeds = ws.seeds;
     std::uint32_t* secrets = ws.secrets;
-    for_each_item(q, n * polys, [=](std::size_t t) {
+    return Items{n * polys, [=](std::size_t t) {
         const std::size_t op = t / polys;
         const unsigned r = static_cast<unsigned>(t % polys);
         const std::uint8_t* rho_prime = seeds + op * 128 + 32;
@@ -559,34 +599,42 @@ void expand_s(sycl::queue& q, const Workspace& ws, std::size_t n) {
             if (out.count == MLDSA_N) break;
             opqc_keccak_f1600(s);
         }
-    });
+    }};
+}
+template <class P>
+void expand_s(sycl::queue& q, const Workspace& ws, std::size_t n) {
+    launch(q, expand_s_work<P>(ws, n));
 }
 
 // tr <- H(pk, 64) of n public keys, to out + i * out_stride (8-byte aligned): KeyGen
 // (Algorithm 6, line 9) into bytes 64..127 of sk (Algorithm 24), Verify (Algorithm 8, line 6)
 template <class P>
-void hash_pk(sycl::queue& q, const std::uint8_t* pk_base, std::uint8_t* out, std::size_t out_stride, std::size_t n) {
+auto hash_pk_work(const std::uint8_t* pk_base, std::uint8_t* out, std::size_t out_stride, std::size_t n) {
     using S = Sizes<P>;
     constexpr unsigned words = S::pk / 8;
-    for_each_item(q, n, [=](std::size_t op) {
+    return Items{n, [=](std::size_t op) {
         const std::uint8_t* pk = pk_base + op * S::pk;
         std::uint64_t s[25];
         absorb<SHAKE256_RATE_WORDS, words>(s, [&](unsigned i) { return load64(pk + 8 * i); });
         pad_and_permute<SHAKE256_RATE_WORDS, words>(s, 0, 0, OPQC_SHAKE_SUFFIX);
 #pragma unroll
         for (unsigned i = 0; i < 8; i++) store64(out + op * out_stride + 8 * i, s[i]);
-    });
+    }};
+}
+template <class P>
+void hash_pk(sycl::queue& q, const std::uint8_t* pk_base, std::uint8_t* out, std::size_t out_stride, std::size_t n) {
+    launch(q, hash_pk_work<P>(pk_base, out, out_stride, n));
 }
 
 // Sign: mu <- H(BytesToBits(tr) || M', 64) (Algorithm 7, line 6; with Message) or the given mu,
 // and rho'' <- H(K || rnd || mu, 64) (line 7), one work-item per signature. Signature op uses
 // key op * key_step: key_step is 1 for a key per signature, 0 for one key for all.
 template <class P, bool Message>
-void sign_prepare(sycl::queue& q, const Workspace& ws, const std::uint8_t* sk_base, std::size_t key_step,
-                  Messages msgs, const std::uint8_t* mu_in, const std::uint8_t* rnd, std::size_t n) {
+auto sign_prepare_work(const Workspace& ws, const std::uint8_t* sk_base, std::size_t key_step, Messages msgs,
+                       const std::uint8_t* mu_in, const std::uint8_t* rnd, std::size_t n) {
     using S = Sizes<P>;
     const Workspace w = ws;
-    for_each_item(q, n, [=](std::size_t op) {
+    return Items{n, [=](std::size_t op) {
         const std::uint8_t* sk = sk_base + op * key_step * S::sk;   // rho || K || tr || ...
         std::uint64_t s[25], mu[8];
         if constexpr (Message) {
@@ -605,7 +653,12 @@ void sign_prepare(sycl::queue& q, const Workspace& ws, const std::uint8_t* sk_ba
         pad_and_permute<SHAKE256_RATE_WORDS, 16>(s, 0, 0, OPQC_SHAKE_SUFFIX);
 #pragma unroll
         for (unsigned i = 0; i < 8; i++) store64(w.rho_pp + op * 64 + 8 * i, s[i]);
-    });
+    }};
+}
+template <class P, bool Message>
+void sign_prepare(sycl::queue& q, const Workspace& ws, const std::uint8_t* sk_base, std::size_t key_step,
+                  Messages msgs, const std::uint8_t* mu_in, const std::uint8_t* rnd, std::size_t n) {
+    launch(q, sign_prepare_work<P, Message>(ws, sk_base, key_step, msgs, mu_in, rnd, n));
 }
 
 // Sign: y <- ExpandMask(rho'', kappa) (Algorithm 7, line 11; Algorithm 34, line 4) for the
@@ -641,11 +694,29 @@ void expand_mask(sycl::queue& q, const Workspace& ws, const std::uint32_t* list,
     });
 }
 
+// InStep of verify_prepare_work, a sum: the hints with hints_in_step, c with sample_in_ball_in_step
+// (mldsa_sycl_in_step.hpp, in a build with OPENPQC_PERF_EXPERIMENTS; 0 in every other)
+constexpr unsigned STEP_HINTS = 1, STEP_BALL = 2;
+
+// c <- SampleInBall(c~): the scheme's function, or for InStep sample_in_ball_in_step on at most `bytes` bytes of
+// H's output
+template <class P, bool InStep>
+OPQC_KERNEL_INLINE inline void sample_in_ball(std::uint32_t* c, const std::uint8_t* c_tilde,
+                                              [[maybe_unused]] unsigned bytes) {
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    if constexpr (InStep) {
+        sample_in_ball_in_step<P::tau, Sizes<P>::ctilde>(c, c_tilde, bytes);
+        return;
+    }
+#endif
+    mldsa_sample_in_ball(c, c_tilde, Sizes<P>::ctilde, P::tau);
+}
+
 // Sign: c~ <- H(mu || w1Encode(w1), lambda/4) (Algorithm 7, line 15), written to the start
 // of the attempt's signature (line 33), and c <- SampleInBall(c~) (line 16)
-template <class P>
+template <class P, bool InStep = false>
 void sign_challenge(sycl::queue& q, const Workspace& ws, const std::uint32_t* list, unsigned spec,
-                    std::size_t slots) {
+                    std::size_t slots, unsigned ball_bytes = 0) {
     using S = Sizes<P>;
     constexpr unsigned words = 8 + S::w1 / 8;
     const Workspace w = ws;
@@ -660,7 +731,7 @@ void sign_challenge(sycl::queue& q, const Workspace& ws, const std::uint32_t* li
         std::uint8_t* c_tilde = w.sig + slot * sig_stride<P>;
 #pragma unroll
         for (unsigned i = 0; i < S::ctilde / 8; i++) store64(c_tilde + 8 * i, s[i]);
-        mldsa_sample_in_ball(w.c + slot * MLDSA_N, c_tilde, S::ctilde, P::tau);
+        sample_in_ball<P, InStep>(w.c + slot * MLDSA_N, c_tilde, ball_bytes);
     });
 }
 
@@ -668,43 +739,58 @@ void sign_challenge(sycl::queue& q, const Workspace& ws, const std::uint32_t* li
 // operation's key, from hash_pk; otherwise mu is given); h <- HintBitUnpack (sigDecode,
 // Algorithm 27, line 5: the flag records h = bottom, which makes the signature invalid, line
 // 4), as a bitmap; c <- SampleInBall(c~) (line 8). One work-item per operation; operation op
-// uses key op * key_step.
+// uses key op * key_step. The work has two parts that need nothing of each other, mu (Mu), which
+// needs tr, and the hints with c (Hints), which need the signature alone: the library does both in
+// one work-item. InStep: STEP_HINTS, STEP_BALL (c from at most ball_bytes bytes).
+template <class P, bool Message, bool Mu = true, bool Hints = true, unsigned InStep = 0>
+auto verify_prepare_work(const Workspace& ws, const std::uint8_t* sig_base, Messages msgs, const std::uint8_t* mu_in,
+                         std::size_t key_step, std::size_t n, unsigned ball_bytes = 0) {
+    const Workspace w = ws;
+    return Items{n, [=](std::size_t op) {
+        if constexpr (Mu) {
+            std::uint8_t* mu = w.mu + op * 64;
+            std::uint64_t s[25];
+            if constexpr (Message) {
+                message_representative(s, w.tr + op * key_step * 64, formatted_message(w.ctx, msgs, op));
+            } else {
+#pragma unroll
+                for (unsigned i = 0; i < 8; i++) s[i] = load64(mu_in + op * 64 + 8 * i);
+            }
+#pragma unroll
+            for (unsigned i = 0; i < 8; i++) store64(mu + 8 * i, s[i]);
+        }
+        if constexpr (Hints) {
+            const std::uint8_t* sig = sig_base + op * Sizes<P>::sig;
+            const std::uint8_t* y = sig + Layout<P>::sig_h;
+            std::uint8_t* bits = reinterpret_cast<std::uint8_t*>(w.w + op * P::k * MLDSA_N);
+            if constexpr ((InStep & STEP_HINTS) != 0) {
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+                w.flags[2 * op] = hints_in_step<P::k, P::omega>(bits, y);
+#endif
+            } else {
+                const unsigned bad_hint = mldsa_hint_bit_unpack(nullptr, y, P::k, P::omega);
+                w.flags[2 * op] = bad_hint;
+                if (bad_hint == 0) {
+                    // h as k x 256 bits for verify_arith: bit j of polynomial i is bit j % 8 of byte
+                    // 32 i + j / 8 -- the indices y[y[omega + i - 1] .. y[omega + i]) of polynomial i
+                    // (Algorithm 21, lines 6-13)
+#pragma unroll
+                    for (unsigned i = 0; i < 4 * P::k; i++) store64(bits + 8 * i, 0);
+                    for (unsigned i = 0; i < P::k; i++) {
+                        for (unsigned index = i == 0 ? 0u : y[P::omega + i - 1]; index < y[P::omega + i]; index++) {
+                            bits[32 * i + y[index] / 8] |= static_cast<std::uint8_t>(1u << (y[index] % 8));
+                        }
+                    }
+                }
+            }
+            sample_in_ball<P, (InStep & STEP_BALL) != 0>(w.c + op * MLDSA_N, sig, ball_bytes);
+        }
+    }};
+}
 template <class P, bool Message>
 void verify_prepare(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig_base, Messages msgs,
                     const std::uint8_t* mu_in, std::size_t key_step, std::size_t n) {
-    using S = Sizes<P>;
-    using Lay = Layout<P>;
-    const Workspace w = ws;
-    for_each_item(q, n, [=](std::size_t op) {
-        const std::uint8_t* sig = sig_base + op * S::sig;
-        std::uint8_t* mu = w.mu + op * 64;
-        std::uint64_t s[25];
-        if constexpr (Message) {
-            message_representative(s, w.tr + op * key_step * 64, formatted_message(w.ctx, msgs, op));
-        } else {
-#pragma unroll
-            for (unsigned i = 0; i < 8; i++) s[i] = load64(mu_in + op * 64 + 8 * i);
-        }
-#pragma unroll
-        for (unsigned i = 0; i < 8; i++) store64(mu + 8 * i, s[i]);
-        const std::uint8_t* y = sig + Lay::sig_h;
-        const unsigned bad_hint = mldsa_hint_bit_unpack(nullptr, y, P::k, P::omega);
-        w.flags[2 * op] = bad_hint;
-        if (bad_hint == 0) {
-            // h as k x 256 bits for verify_arith: bit j of polynomial i is bit j % 8 of byte
-            // 32 i + j / 8 -- the indices y[y[omega + i - 1] .. y[omega + i]) of polynomial i
-            // (Algorithm 21, lines 6-13)
-            std::uint8_t* bits = reinterpret_cast<std::uint8_t*>(w.w + op * P::k * MLDSA_N);
-#pragma unroll
-            for (unsigned i = 0; i < 4 * P::k; i++) store64(bits + 8 * i, 0);
-            for (unsigned i = 0; i < P::k; i++) {
-                for (unsigned index = i == 0 ? 0u : y[P::omega + i - 1]; index < y[P::omega + i]; index++) {
-                    bits[32 * i + y[index] / 8] |= static_cast<std::uint8_t>(1u << (y[index] % 8));
-                }
-            }
-        }
-        mldsa_sample_in_ball(w.c + op * MLDSA_N, sig, S::ctilde, P::tau);
-    });
+    launch(q, verify_prepare_work<P, Message>(ws, sig_base, msgs, mu_in, key_step, n));
 }
 
 // Verify: c~' <- H(mu || w1Encode(w1'), lambda/4) (Algorithm 8, line 12) and the result
@@ -819,12 +905,12 @@ void keygen_arith(sycl::queue& q, const Workspace& ws, std::uint8_t* pk_base, st
 // is examined without a branch on it (mldsa_infnorm_geq), and only the one bit of the outcome is
 // public: it is the same for every key that KeyGen outputs.
 template <class P>
-void sign_setup(sycl::queue& q, const Workspace& ws, const std::uint8_t* sk_base, std::size_t n) {
+auto sign_setup_work(const Workspace& ws, const std::uint8_t* sk_base, std::size_t n) {
     using S = Sizes<P>;
     using Lay = Layout<P>;
     constexpr unsigned k = P::k, l = P::l;
     const Workspace w = ws;
-    for_each_team(q, n, [=](const Team& t) {
+    return Teams{n, [=](const Team& t) {
         const unsigned g = t.g;
         const std::uint8_t* sk = buffer(sk_base) + t.op * S::sk;
         std::uint32_t* out = workspace(w.secrets) + t.op * (l + 2 * k) * MLDSA_N;
@@ -853,7 +939,11 @@ void sign_setup(sycl::queue& q, const Workspace& ws, const std::uint8_t* sk_base
         const bool malformed = team_or(t, bad) != 0;
         if (t.active && g == 0) w.bad_key[t.op] = malformed ? 1 : 0;
         clear_local(t);
-    });
+    }};
+}
+template <class P>
+void sign_setup(sycl::queue& q, const Workspace& ws, const std::uint8_t* sk_base, std::size_t n) {
+    launch(q, sign_setup_work<P>(ws, sk_base, n));
 }
 
 // Sign, every attempt: y (ExpandMask, Algorithm 34, line 5: BitUnpack(v, gamma1 - 1, gamma1)),
@@ -1069,13 +1159,13 @@ void sign_select(sycl::queue& q, const Workspace& ws, const std::uint32_t* list,
 
 // Verify: Algorithm 8, lines 2-3 (z of sigDecode), 9 and 10, with w1Encode (line 12)
 template <class P>
-void verify_arith(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig_base, const std::uint8_t* pk_base,
-                  std::size_t key_step, std::size_t n) {
+auto verify_arith_work(const Workspace& ws, const std::uint8_t* sig_base, const std::uint8_t* pk_base,
+                       std::size_t key_step, std::size_t n) {
     using S = Sizes<P>;
     using Lay = Layout<P>;
     constexpr unsigned k = P::k, l = P::l;
     const Workspace w = ws;
-    for_each_team(q, n, [=](const Team& t) {
+    return Teams{n, [=](const Team& t) {
         const unsigned g = t.g;
         const std::uint8_t* sig = sig_base + t.op * S::sig;   // any alignment: S::sig is odd for ML-DSA-65
         const std::uint8_t* pk = buffer(pk_base) + t.op * key_step * S::pk;
@@ -1139,17 +1229,167 @@ void verify_arith(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig_b
         const std::uint32_t z_bad = team_or(t, bad);
         if (t.active && g == 0) w.flags[2 * t.op + 1] = z_bad != 0 ? 1 : 0;
         clear_local(t);
+    }};
+}
+template <class P>
+void verify_arith(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig_base, const std::uint8_t* pk_base,
+                  std::size_t key_step, std::size_t n) {
+    launch(q, verify_arith_work<P>(ws, sig_base, pk_base, key_step, n));
+}
+
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+// ------------------------------------------------------------------ variants (experiments)
+
+// Other kernels for the same bytes, in a build with OPENPQC_PERF_EXPERIMENTS: a sum of the two below, chosen
+// per context with opqc_sycl_mldsa_set_experiment, or for every new context with OPENPQC_MLDSA_SYCL_EXPERIMENT
+// in the environment. TOGETHER: stages that need nothing of each other share a launch (together), each kind
+// of work in work-groups of its own, since a warp that held two kinds would run them one after the other:
+//   KeyGen   H(xi) | ExpandA with ExpandS | arithmetic | tr                              4 launches for 5
+//   Verify   tr with ExpandA and with the hints and c | arithmetic with mu | c~'        3 for 5 (with the
+//            hints in step, or for fewer than 4 signatures)
+//   Sign     mu and rho'' with ExpandA and with the NTTs of the key | the first list     2 for 4, before the
+//            rounds, which are a chain of stages and keep their launches
+// IN_STEP: Verify unpacks the hints, and Verify and Sign's rounds sample c, with the functions of
+// mldsa_sycl_in_step.hpp. Both by the size of the launch (shares, steps). KeyGen's pair-wise consistency test
+// keeps the library's kernels (keygen_pct).
+namespace experiment {
+
+constexpr unsigned TOGETHER = 1, IN_STEP = 2, ALL = 3;
+
+// TOGETHER: a launch is shared while the call is small. The stages of a call of few operations are over when
+// their longest work-item is, and a shared launch waits for the longest of its stages only; a call that fills
+// the device runs as many work-items as fit at a time whatever the launches are, and a kernel that holds two
+// kinds of work needs the registers of both. device_items: the work-items the device holds at once, taken as
+// 1024 for each compute unit; an arithmetic stage has TEAM for each operation. The bound is where the gain
+// ended on an RTX 2080 SUPER (46 compute units) for the three parameter sets: KeyGen's shared launch gained up
+// to 512 operations and lost up to 12 % from 1024 on; Verify's first gained 1 to 9 % more up to 4096 signatures
+// in one context, and lost up to 20 % there when two contexts took turns.
+constexpr bool shares(std::size_t n, std::size_t device_items) { return 2 * TEAM * n <= device_items; }
+
+// IN_STEP: the kernels of a launch of so many work-items (STEP_HINTS, STEP_BALL). The two functions make more
+// passes than the scheme's, whose loops cost little while few work-items share a warp: each from the size at
+// which the two took the same time on that card, for the three parameter sets (the hints 3 to 4; c 32 to 64).
+constexpr std::size_t HINTS_IN_STEP_FROM = 4, BALL_IN_STEP_FROM = 48;
+constexpr unsigned steps(unsigned kinds, std::size_t work_items) {
+    if ((kinds & IN_STEP) == 0) return 0;
+    return (work_items >= HINTS_IN_STEP_FROM ? STEP_HINTS : 0) | (work_items >= BALL_IN_STEP_FROM ? STEP_BALL : 0);
+}
+
+static_assert(TEAMS * TEAM == HASH_GROUP, "teams and single work-items share a launch in work-groups of one size");
+
+constexpr std::size_t whole_groups(std::size_t n) { return (n + HASH_GROUP - 1) / HASH_GROUP * HASH_GROUP; }
+
+// The work of work-item i of a launch that holds several kinds of Items, each from a work-group boundary on
+template <class F, class... Rest>
+OPQC_KERNEL_INLINE inline void item_of(std::size_t i, const Items<F>& first, const Items<Rest>&... rest) {
+    const std::size_t mine = whole_groups(first.n);
+    if (i < mine) {
+        if (i < first.n) first.f(i);
+    } else if constexpr (sizeof...(Rest) > 0) {
+        item_of(i - mine, rest...);
+    }
+}
+
+// One launch for several kinds of work: the teams of an arithmetic stage, if there is one, in the first
+// work-groups, as for_each_team has them (only they reach barriers and use local memory), then the items
+template <class... F>
+void together(sycl::queue& q, const Items<F>&... items) {
+    q.parallel_for(sycl::nd_range<1>((whole_groups(items.n) + ...), HASH_GROUP),
+                   [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE { item_of(it.get_global_id(0), items...); });
+}
+template <class T, class... F>
+void together(sycl::queue& q, const Teams<T>& teams, const Items<F>&... items) {
+    const std::size_t team_items = (teams.n + TEAMS - 1) / TEAMS * HASH_GROUP;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<std::uint32_t, 1> local(sycl::range<1>(TEAMS * BATCH * MLDSA_N), h);
+        h.parallel_for(sycl::nd_range<1>(team_items + (whole_groups(items.n) + ...), HASH_GROUP),
+                       [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
+                           const std::size_t i = it.get_global_id(0);
+                           if (i < team_items) {
+                               const unsigned t = static_cast<unsigned>(it.get_local_id(0)) / TEAM;
+                               const std::size_t op = it.get_group(0) * TEAMS + t;
+                               teams.f(Team{it, op < teams.n ? op : teams.n - 1,
+                                            static_cast<unsigned>(it.get_local_id(0)) % TEAM, op < teams.n,
+                                            &local[t * BATCH * MLDSA_N]});
+                           } else {
+                               item_of(i - team_items, items...);
+                           }
+                       });
     });
 }
 
+// Verify with a variant: the library's stages (verify, below) with the kernels of InStep (STEP_HINTS, STEP_BALL),
+// for `shared` in three launches
+template <class P, bool Message, unsigned InStep>
+void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Messages msgs, const std::uint8_t* mu,
+            const std::uint8_t* pk, std::size_t key_step, std::int32_t* status, std::size_t n, bool shared,
+            unsigned ball_bytes) {
+    using S = Sizes<P>;
+    const std::size_t keys = key_step ? n : 1;
+    const auto matrix = expand_a_work<P>(pk, S::pk, ws.matrix, keys);
+    if (shared) {
+        // tr and A^ need the key, the hints and c the signature; mu needs tr, and the arithmetic no mu
+        const auto hints =
+                verify_prepare_work<P, Message, false, true, InStep>(ws, sig, msgs, mu, key_step, n, ball_bytes);
+        const auto representative = verify_prepare_work<P, Message, true, false>(ws, sig, msgs, mu, key_step, n);
+        if constexpr (Message) together(q, hash_pk_work<P>(pk, ws.tr, 64, keys), matrix, hints);
+        else together(q, matrix, hints);
+        together(q, verify_arith_work<P>(ws, sig, pk, key_step, n), representative);
+    } else {
+        if constexpr (Message) hash_pk<P>(q, pk, ws.tr, 64, keys);
+        launch(q, verify_prepare_work<P, Message, true, true, InStep>(ws, sig, msgs, mu, key_step, n, ball_bytes));
+        launch(q, matrix);
+        verify_arith<P>(q, ws, sig, pk, key_step, n);
+    }
+    verify_final<P>(q, ws, sig, status, n);   // c~' and the result
+}
+
+// The variant a new context starts with: the value of OPENPQC_MLDSA_SYCL_EXPERIMENT in the environment (0 to
+// 3), so that a program that never calls opqc_sycl_mldsa_set_experiment runs on the variant, the test suite
+// above all; 0 without it. The process says once on stderr which variant its contexts start with, or that the
+// value is ignored, so that the log of a run shows which tests ran on it.
+inline unsigned initial_variant() {
+    const char* s = std::getenv("OPENPQC_MLDSA_SYCL_EXPERIMENT");
+    if (!s || s[0] == '\0') return 0;
+    const bool valid = s[0] >= '0' && s[0] <= '0' + static_cast<int>(ALL) && s[1] == '\0';
+    const unsigned variant = valid ? static_cast<unsigned>(s[0] - '0') : 0;
+    static std::atomic_flag said = ATOMIC_FLAG_INIT;
+    if (!said.test_and_set()) {
+        if (valid) std::fprintf(stderr, "openpqc_mldsa_sycl: contexts start with variant %u\n", variant);
+        else std::fprintf(stderr, "openpqc_mldsa_sycl: OPENPQC_MLDSA_SYCL_EXPERIMENT is not 0 to %u: ignored\n", ALL);
+    }
+    return variant;
+}
+
+} // namespace experiment
+#endif // OPENPQC_MLDSA_SYCL_EXPERIMENTS
+
 // ------------------------------------------------------------------ the three operations
+
+// The variant of a call to one of the three, of a build with OPENPQC_PERF_EXPERIMENTS (experiment, above):
+// `kinds`, a sum of TOGETHER and IN_STEP, 0 for the library's kernels and in every other build; the bytes of
+// H's output that sample_in_ball_in_step may take (fewer than 128 in tests only); and the work-items that the
+// device holds at once (experiment::shares).
+struct Variant {
+    unsigned kinds = 0;
+    unsigned ball_bytes = 128;
+    std::size_t device_items = 0;
+};
 
 template <class P>
 void keygen(sycl::queue& q, const Workspace& ws, std::uint8_t* pk, std::uint8_t* sk, const std::uint8_t* xi,
-            std::size_t n) {
+            std::size_t n, [[maybe_unused]] Variant variant = {}) {
     keygen_seed<P>(q, ws, xi, n);                      // (rho, rho', K)
-    expand_a<P>(q, ws.seeds, 128, ws.matrix, n);       // A^
-    expand_s<P>(q, ws, n);                             // s1, s2
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    if ((variant.kinds & experiment::TOGETHER) != 0 && experiment::shares(n, variant.device_items)) {
+        // A^ needs rho, s1 and s2 need rho'
+        experiment::together(q, expand_a_work<P>(ws.seeds, 128, ws.matrix, n), expand_s_work<P>(ws, n));
+    } else
+#endif
+    {
+        expand_a<P>(q, ws.seeds, 128, ws.matrix, n);   // A^
+        expand_s<P>(q, ws, n);                         // s1, s2
+    }
     keygen_arith<P>(q, ws, pk, sk, n);                 // t1, t0; pk, and sk except tr
     hash_pk<P>(q, pk, sk + 64, Sizes<P>::sk, n);      // tr
 }
@@ -1223,17 +1463,27 @@ template <class P, bool Message, class Queue, class Probe = NoProbe>
 std::size_t sign(Queue& q, const Workspace& ws, const Schedule& schedule, std::size_t max_slots, SignStats& stats,
                  std::uint8_t* sig, const std::uint8_t* sk, std::size_t key_step, Messages msgs,
                  const std::uint8_t* mu, const std::uint8_t* rnd, std::int32_t* status, std::size_t n,
-                 Probe probe = {}) {
+                 Probe probe = {}, [[maybe_unused]] Variant variant = {}) {
     using S = Sizes<P>;
     const std::size_t keys = key_step ? n : 1;
-    sign_prepare<P, Message>(q, ws, sk, key_step, msgs, mu, rnd, n);   // mu, rho''
-    probe(Message ? "mu + rho''" : "rho''");
-    expand_a<P>(q, sk, S::sk, ws.matrix, keys);              // A^
-    probe("ExpandA");
-    sign_setup<P>(q, ws, sk, keys);                          // s1^, s2^, t0^
     std::uint32_t* list = ws.lists;
     std::uint32_t* next = ws.lists + max_slots;
     sycl::queue& base = q;   // the launch helpers of this file (ADL would also find Core's for a ContextQueue)
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    if ((variant.kinds & experiment::TOGETHER) != 0 && experiment::shares(n, variant.device_items)) {
+        // mu and rho'' need the key and the message, A^ and the NTTs the key
+        experiment::together(base, sign_setup_work<P>(ws, sk, keys),
+                             sign_prepare_work<P, Message>(ws, sk, key_step, msgs, mu, rnd, n),
+                             expand_a_work<P>(sk, S::sk, ws.matrix, keys));
+    } else
+#endif
+    {
+        sign_prepare<P, Message>(q, ws, sk, key_step, msgs, mu, rnd, n);   // mu, rho''
+        probe(Message ? "mu + rho''" : "rho''");
+        expand_a<P>(q, sk, S::sk, ws.matrix, keys);              // A^
+        probe("ExpandA");
+        sign_setup<P>(q, ws, sk, keys);                          // s1^, s2^, t0^
+    }
     for_each_item(base, n, [=](std::size_t i) { list[i] = static_cast<std::uint32_t>(i); });
     q.memset(ws.count, 0, sizeof(Counters));
     probe("NTT of s1 s2 t0");
@@ -1248,7 +1498,12 @@ std::size_t sign(Queue& q, const Workspace& ws, const Schedule& schedule, std::s
         probe("ExpandMask");
         sign_commit<P>(q, ws, list, spec, key_step, slots);
         probe("w = A y");
-        sign_challenge<P>(q, ws, list, spec, slots);
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+        if ((experiment::steps(variant.kinds, slots) & STEP_BALL) != 0)
+            sign_challenge<P, true>(q, ws, list, spec, slots, variant.ball_bytes);
+        else
+#endif
+            sign_challenge<P>(q, ws, list, spec, slots);
         probe("c~ + SampleInBall");
         sign_respond<P>(q, ws, list, spec, key_step, slots);
         probe("z r0 ct0 h");
@@ -1273,9 +1528,30 @@ std::size_t sign(Queue& q, const Workspace& ws, const Schedule& schedule, std::s
 // then tr and A^ are computed once
 template <class P, bool Message>
 void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Messages msgs, const std::uint8_t* mu,
-            const std::uint8_t* pk, std::size_t key_step, std::int32_t* status, std::size_t n) {
+            const std::uint8_t* pk, std::size_t key_step, std::int32_t* status, std::size_t n,
+            [[maybe_unused]] Variant variant = {}) {
     using S = Sizes<P>;
     const std::size_t keys = key_step ? n : 1;
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    const unsigned in_step = experiment::steps(variant.kinds, n);
+    // The hints share the first launch only if they are unpacked in step, or in a launch too small for that:
+    // in work-items of their own the scheme's loops took a warp longer than tr, and Verify of 32 to 2048
+    // signatures then ran at 0.83 to 0.99 of the library's rate
+    const bool shared = (variant.kinds & experiment::TOGETHER) != 0 && experiment::shares(n, variant.device_items) &&
+                        ((in_step & STEP_HINTS) != 0 || n < experiment::HINTS_IN_STEP_FROM);
+    if (shared || in_step != 0) {
+        const auto with = [&]<unsigned InStep>(std::integral_constant<unsigned, InStep>) {
+            experiment::verify<P, Message, InStep>(q, ws, sig, msgs, mu, pk, key_step, status, n, shared,
+                                                   variant.ball_bytes);
+        };
+        switch (in_step) {
+        case 0: with(std::integral_constant<unsigned, 0>{}); break;
+        case STEP_HINTS: with(std::integral_constant<unsigned, STEP_HINTS>{}); break;
+        default: with(std::integral_constant<unsigned, STEP_HINTS | STEP_BALL>{}); break;
+        }
+        return;
+    }
+#endif
     if constexpr (Message) hash_pk<P>(q, pk, ws.tr, 64, keys);       // tr
     verify_prepare<P, Message>(q, ws, sig, msgs, mu, key_step, n);   // mu, h, c
     expand_a<P>(q, pk, S::pk, ws.matrix, keys);                      // A^
@@ -1405,6 +1681,10 @@ struct opqc_sycl_mldsa : openpqc::gpu::Context<gpu::SECTIONS> {
     Workspace ws{};
     gpu::Schedule schedule;
     gpu::SignStats stats;
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    gpu::Variant experiment;   // the variant the calls run (set_variant): the library's kernels at first
+    bool on_gpu = false;       // info::device::device_type is gpu
+#endif
 
     opqc_sycl_mldsa(const sycl::device& dev, int lvl, std::size_t batch, const sycl::context* app)
         : openpqc::gpu::Context<gpu::SECTIONS>(dev, batch, app), level(lvl) {}
@@ -1414,6 +1694,27 @@ namespace {
 
 using openpqc::gpu::guarded;
 using openpqc::gpu::Lock;
+
+// The variant of the context's calls: the library's kernels in a build without the variants
+inline gpu::Variant variant_of([[maybe_unused]] const opqc_sycl_mldsa* ctx) {
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    return ctx->experiment;
+#else
+    return {};
+#endif
+}
+
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+// The variant that the context's calls run from now on: `kinds` on a GPU, the library's kernels on any other
+// device. Stages that share a launch keep a GPU busy that the library's launches leave idle; on a CPU device
+// ML-KEM's did the opposite in large calls (ML/KEM/sycl/mlkem_sycl.cpp, set_variant). The in-step functions
+// keep the work-items of a warp together; a CPU device has no warps, and they do more work for every input:
+// AdaptiveCpp's OpenMP device gave the same bytes with them, up to 5 % later.
+void set_variant(opqc_sycl_mldsa* ctx, unsigned kinds, unsigned ball_bytes = 128) {
+    ctx->experiment.kinds = ctx->on_gpu ? kinds : 0;
+    ctx->experiment.ball_bytes = ball_bytes;
+}
+#endif
 
 // Zeroizes the given secret sections of the first `ops` operations and `slots` slots; the
 // memsets are queued behind the operation that used them.
@@ -1545,11 +1846,12 @@ int sign_any(opqc_sycl_mldsa* ctx, std::uint8_t* sig, gpu::Messages msgs, const 
             if (msgs.msg) {
                 const gpu::Messages part = openpqc::gpu::chunk(msgs, off);
                 slots = gpu::sign<P, true>(ctx->queue, ctx->ws, ctx->schedule, ctx->max_batch, ctx->stats,
-                                           sig + off * S::sig, keys, key_step, part, nullptr, rnd + off * 32, st, m);
+                                           sig + off * S::sig, keys, key_step, part, nullptr, rnd + off * 32, st, m,
+                                           gpu::NoProbe{}, variant_of(ctx));
             } else {
                 slots = gpu::sign<P, false>(ctx->queue, ctx->ws, ctx->schedule, ctx->max_batch, ctx->stats,
                                             sig + off * S::sig, keys, key_step, msgs, mu + off * 64, rnd + off * 32,
-                                            st, m);
+                                            st, m, gpu::NoProbe{}, variant_of(ctx));
             }
         });
         return slots;
@@ -1627,10 +1929,10 @@ int verify_any(opqc_sycl_mldsa* ctx, const std::uint8_t* sig, gpu::Messages msgs
                 if (msgs.msg) {
                     const gpu::Messages part = openpqc::gpu::chunk(msgs, off);
                     gpu::verify<P, true>(ctx->queue, ctx->ws, sig + off * S::sig, part, nullptr, keys, key_step,
-                                         status + off, m);
+                                         status + off, m, variant_of(ctx));
                 } else {
                     gpu::verify<P, false>(ctx->queue, ctx->ws, sig + off * S::sig, msgs, mu + off * 64, keys,
-                                          key_step, status + off, m);
+                                          key_step, status + off, m, variant_of(ctx));
                 }
             });
             return m;   // a slot per operation (SLOT_SECTIONS)
@@ -1836,6 +2138,11 @@ int create_context(opqc_sycl_mldsa** out, int level, std::size_t max_batch, int 
                             words(gpu::BAD_KEY),
                             at(gpu::PCT_ZERO),    at(gpu::PCT_SIG),  reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)),
                             extra,                reinterpret_cast<std::uint32_t*>(extra + 256)};
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+        ctx->on_gpu = dev.is_gpu();
+        ctx->experiment.device_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
+        set_variant(ctx.get(), gpu::experiment::initial_variant());   // before the self-test, which then runs on it
+#endif
 #if OPQC_MLDSA_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
         if (rc != 0) return rc;
@@ -1888,6 +2195,16 @@ extern "C" int opqc_sycl_mldsa_sign_stats(const opqc_sycl_mldsa* ctx, std::size_
     return 0;
 }
 
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+// The launch variant of the context's later calls (openpqc_mldsa_sycl.h)
+extern "C" int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa* ctx, unsigned variant, unsigned ball_bytes) {
+    if (!ctx || variant > gpu::experiment::ALL || ball_bytes > 128) return -1;
+    const Lock lock(ctx->mutex);
+    set_variant(ctx, variant, ball_bytes == 0 ? 128 : ball_bytes);
+    return 0;
+}
+#endif
+
 namespace {
 
 // Fail closed for KeyGen (openpqc_mldsa_sycl.h, Results): a call that failed (no randomness,
@@ -1930,7 +2247,7 @@ extern "C" int opqc_sycl_mldsa_keypair_derand(opqc_sycl_mldsa* ctx, std::uint8_t
             using P = decltype(p);
             std::uint8_t* pk_chunk = pk + off * Sizes<P>::pk;
             std::uint8_t* sk_chunk = sk + off * Sizes<P>::sk;
-            gpu::keygen<P>(ctx->queue, ctx->ws, pk_chunk, sk_chunk, seeds + off * 32, m);
+            gpu::keygen<P>(ctx->queue, ctx->ws, pk_chunk, sk_chunk, seeds + off * 32, m, variant_of(ctx));
             if constexpr (gpu::KEYGEN_PCT)
                 slots = gpu::keygen_pct<P>(ctx->queue, ctx->ws, ctx->schedule, ctx->max_batch, pk_chunk, sk_chunk, m,
                                            failed_pairs);

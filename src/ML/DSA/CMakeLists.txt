@@ -57,7 +57,13 @@ add_library(openpqc::mldsa ALIAS openpqc_mldsa)
 
 # GPU backend: batched ML-DSA on any SYCL device (see sycl/openpqc_mldsa_sycl.h)
 if(OPENPQC_HAVE_SYCL)
-    _openpqc_sycl_backend(openpqc_mldsa_sycl sycl/mldsa_sycl.cpp)   # top-level CMakeLists.txt
+    # OPENPQC_PERF_EXPERIMENTS: the backend also holds its launch variant (opqc_sycl_mldsa_set_experiment)
+    set(_openpqc_mldsa_sycl_definitions "")
+    if(OPENPQC_PERF_EXPERIMENTS)
+        set(_openpqc_mldsa_sycl_definitions OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    endif()
+    _openpqc_sycl_backend(openpqc_mldsa_sycl sycl/mldsa_sycl.cpp   # top-level CMakeLists.txt
+                          DEFINITIONS ${_openpqc_mldsa_sycl_definitions})
     add_library(openpqc::mldsa_sycl ALIAS openpqc_mldsa_sycl)
     target_link_libraries(openpqc_mldsa_sycl PUBLIC openpqc_core openpqc_core_sycl)
     # KeyGen with the pair-wise consistency test of FIPS 140-3 (sycl/mldsa_sycl.cpp) in FIPS 140-3 mode only, as for
