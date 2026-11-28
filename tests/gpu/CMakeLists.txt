@@ -76,6 +76,28 @@ if(OPENPQC_HAVE_SYCL)
         set_tests_properties(mlkem_sycl_faults${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800)
     endforeach()
 
+    # A build with OPENPQC_PERF_EXPERIMENTS: ML-KEM's test of the backend once more on each launch variant, and the
+    # GPU API's test on the variant with every change (3). A new context starts with the variant of
+    # OPENPQC_MLKEM_SYCL_EXPERIMENT, and the process says so on stderr: the log shows that a test ran on it.
+    # mlkem_sycl_variants: every variant against the library's launches byte for byte, for calls of 1 to 1000
+    # operations with refused keys and a changed ciphertext among them (bench/gpu/exp_mlkem_launch_sycl.cpp, "check").
+    # The white-box tests above count the library's launches: no variant runs with injected faults.
+    if(OPENPQC_PERF_EXPERIMENTS)
+        foreach(variant IN ITEMS 1 2 3)
+            add_test(NAME mlkem_sycl_variant${variant} COMMAND test_mlkem_sycl 1000)
+            set_tests_properties(mlkem_sycl_variant${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800
+                                 ENVIRONMENT OPENPQC_MLKEM_SYCL_EXPERIMENT=${variant})
+        endforeach()
+        add_test(NAME gpu_api_variant3 COMMAND test_gpu_api)
+        set(_openpqc_variant3 OPENPQC_MLKEM_SYCL_EXPERIMENT=3)
+        set_tests_properties(gpu_api_variant3 PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 3600
+                             ENVIRONMENT "${_openpqc_variant3}")
+        if(OPENPQC_BUILD_BENCHMARKS)   # the program is built with the benchmarks
+            add_test(NAME mlkem_sycl_variants COMMAND exp_mlkem_launch_sycl check 4096)
+            set_tests_properties(mlkem_sycl_variants PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800)
+        endif()
+    endif()
+
     # ML-DSA: the three parameter sets on every device, byte for byte against the CPU library; fresh randomness,
     # the status and error contract, the self-test's answers, two threads on one context. "sticky" makes a real
     # fault inside the signing loop on an NVIDIA GPU, after which CUDA refuses all work of the process on that

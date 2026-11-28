@@ -136,3 +136,28 @@ if(OPENPQC_HAVE_SYCL)
     endif()
     openpqc_sycl_sources(profile_slhdsa_stages_sycl gpu/profile_slhdsa_stages_sycl.cpp)
 endif()
+
+# The host-path experiments (OPENPQC_PERF_EXPERIMENTS): what the copies, the launch sizes and the randomness cost
+# between the host and the kernels, each variant checked against the library's bytes before it is timed
+if(OPENPQC_PERF_EXPERIMENTS)
+    # the random bytes one host core and several deliver: the operating system, the library, DRBG variants
+    add_executable(exp_drbg_rate cpu/exp_drbg_rate.cpp)
+    target_link_libraries(exp_drbg_rate PRIVATE openpqc_core Threads::Threads)
+    target_compile_features(exp_drbg_rate PRIVATE cxx_std_20)
+endif()
+if(OPENPQC_PERF_EXPERIMENTS AND OPENPQC_HAVE_SYCL)
+    # the copies of one launch under the kernels of another (several contexts), and fewer bytes on the bus
+    add_executable(exp_overlap_sycl gpu/exp_overlap_sycl.cpp)
+    target_link_libraries(exp_overlap_sycl PRIVATE openpqc_mlkem_sycl ${CMAKE_DL_LIBS})
+    target_compile_features(exp_overlap_sycl PRIVATE cxx_std_20)
+
+    # ML-KEM with the backend's launch variants (opqc_sycl_mlkem_set_experiment), and their check against the library
+    add_executable(exp_mlkem_launch_sycl gpu/exp_mlkem_launch_sycl.cpp)
+    target_link_libraries(exp_mlkem_launch_sycl PRIVATE openpqc_mlkem_sycl ${CMAKE_DL_LIBS})
+    target_compile_features(exp_mlkem_launch_sycl PRIVATE cxx_std_20)
+
+    # the same operations through the GPU API on contexts with different launch sizes, any parameter set
+    add_executable(exp_launch_sycl gpu/exp_launch_sycl.cpp)
+    target_link_libraries(exp_launch_sycl PRIVATE OpenPQC::sycl OpenPQC::openpqc ${CMAKE_DL_LIBS})
+    target_compile_features(exp_launch_sycl PRIVATE cxx_std_20)
+endif()

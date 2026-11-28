@@ -163,6 +163,11 @@ its contract with the module's state; `core_sycl` (the helpers the backends shar
 (skipped without one). Without the label, `sycl_exports` checks that the shared `openpqc_sycl` exports the GPU API
 (`openpqc_gpu_*`) and nothing else, with `openpqc_sycl_testing` as the control (Linux).
 
+A build with `OPENPQC_PERF_EXPERIMENTS` adds `mlkem_sycl_variant1` to `mlkem_sycl_variant3` and `gpu_api_variant3`
+(`mlkem_sycl` and `gpu_api` on the launch variants of ML-KEM's backend, chosen with `OPENPQC_MLKEM_SYCL_EXPERIMENT`)
+and `mlkem_sycl_variants` (every variant against the library's launches, byte for byte). The fault-injection tests
+compile the backends without the variants and do not run on them.
+
 ## CI presets
 
 `CMakePresets.json` holds the configurations that CI builds (build trees under `build-presets/`), with

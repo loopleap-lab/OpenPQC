@@ -14,6 +14,7 @@ turn their CSV output into tables and figures. They are built with the project (
 | `gpu/profile_stages_sycl.cpp`, `gpu/profile_*_stages_sycl.cpp` | Time per stage of each scheme's GPU pipeline |
 | `gpu/bench_latency_sycl.cpp` | Latency of a small example program, step by step |
 | `gpu/*.cu` | Optional NVIDIA cuPQC baselines (`OPENPQC_CUPQC_DIR`) |
+| `gpu/exp_*_sycl.cpp`, `cpu/exp_drbg_rate.cpp` | Experiments on the path between the host and the kernels (`OPENPQC_PERF_EXPERIMENTS`): overlapped copies, launch variants and sizes, host randomness |
 | `compare_gpu.py`, `compare_latency.py` | Tables from the CSV files |
 | `plot_cpu_vs_gpu.py`, `plot_platforms.py`, `plot_latency.py` | Figures from the CSV files |
 | `bench_common.hpp` | Statistics, timing and GPU monitoring shared by the benchmarks |

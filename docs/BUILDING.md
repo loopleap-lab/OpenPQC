@@ -115,6 +115,7 @@ builds, with the -O0 figures given apart.
 | `OPENPQC_BENCH_CYCLES` | `PERF` | Cycle counter for the single-thread CPU benchmarks: `NO`, `PERF`, `PMU`, or `MAC` |
 | `OPENPQC_VALGRIND` | Found on `PATH` | Valgrind executable for the constant-time tests: `core_*_ct`, `mlkemNNN_ct`, `mldsa_ct`, `slhdsa_ct` at the build's optimization level, the same with the libraries compiled at fixed levels (`mlkemNNN_O1_ct` … `_Os_ct`, `mldsa_O1_ct` … `_Os_ct`, `slhdsa_O2_ct`), and `mlkemNNN_ct_production` (ML-KEM's Encaps and Decaps in the library as built); `OFF` leaves them out (CTest reports them as skipped) |
 | `OPENPQC_VALGRIND_INCLUDE_DIR` | Auto-detected | Valgrind headers for the constant-time tests |
+| `OPENPQC_PERF_EXPERIMENTS` | `OFF` | Build the host-path experiments (`bench/gpu/exp_*_sycl.cpp`, `bench/cpu/exp_drbg_rate.cpp`) and compile ML-KEM's SYCL backend with its launch variants, which a context runs only after `opqc_sycl_mlkem_set_experiment`, or when `OPENPQC_MLKEM_SYCL_EXPERIMENT` (1 to 3) is set in the environment, as the tests `*_variant<N>` do; `OFF`: the libraries hold none of that code |
 | `OPENPQC_CUPQC_DIR` | Empty | Optional NVIDIA cuPQC SDK path: builds the cuPQC baseline benchmarks (needs CUDA); their results are covered by NVIDIA's licence, and this repository does not publish them |
 
 Restricting SLH-DSA GPU parameter sets reduces DPC++ link time but leaves the omitted sets unavailable

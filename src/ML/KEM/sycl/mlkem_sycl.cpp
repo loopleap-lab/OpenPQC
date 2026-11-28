@@ -47,6 +47,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+#include <atomic>
+#include <cstdio>
+#endif
 
 #include "Core/opqc_platform.h"
 #include "Core/opqc_sha3.h"
@@ -746,6 +750,315 @@ void decaps(sycl::queue& q, const Workspace& ws, std::uint8_t* ss, const std::ui
     encrypt<P, true>(q, ws, ek, ws.msg, const_cast<std::uint8_t*>(c), ss, status, n);   // K, status
 }
 
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+// ------------------------------------------------------------------ launch variants (experiments)
+
+// Other launches for the same bytes, chosen per context with opqc_sycl_mlkem_set_experiment, or for every new
+// context with OPENPQC_MLKEM_SYCL_EXPERIMENT in the environment, in a build with OPENPQC_PERF_EXPERIMENTS. PRF_ONCE: the 2k + 1 PRF outputs of Encaps and Decaps in one launch for two.
+// SIDE_BY_SIDE: stages that do not depend on each other share a launch, each kind of work in work-groups of its
+// own, since a warp that held two kinds would run them one after the other:
+//   KeyGen   G | SampleNTT with PRF | arithmetic | H(ek)                          4 launches for 5
+//   Encaps   H(ek) and G with SampleNTT | PRF | encrypt                           4 for 6 (3 with PRF_ONCE)
+//   Decaps   decrypt with the dk check, with J and with SampleNTT | G | PRF | encrypt   5 for 6 (4 with PRF_ONCE)
+namespace experiment {
+
+constexpr unsigned PRF_ONCE = 1, SIDE_BY_SIDE = 2;
+static_assert(TEAMS * TEAM == HASH_GROUP, "teams and single work-items share a launch in work-groups of one size");
+
+constexpr std::size_t whole_groups(std::size_t n) { return (n + HASH_GROUP - 1) / HASH_GROUP * HASH_GROUP; }
+
+// f1(i) for i < n1 and f2(j) for j < n2 in one launch: the second kind starts at a work-group boundary
+template <class F1, class F2>
+void for_each_item_2(sycl::queue& q, std::size_t n1, F1 f1, std::size_t n2, F2 f2) {
+    const std::size_t g1 = whole_groups(n1), g2 = whole_groups(n2);
+    q.parallel_for(sycl::nd_range<1>(g1 + g2, HASH_GROUP), [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
+        const std::size_t i = it.get_global_id(0);
+        if (i < g1) {
+            if (i < n1) f1(i);
+        } else if (i - g1 < n2) {
+            f2(i - g1);
+        }
+    });
+}
+
+// ft(team) for the n operations, as for_each_team, with f1(i) for i < n1, f2(i) for i < n2 and f3(i) for
+// i < n3 in the same launch. Only the teams' work-groups reach barriers and use local memory.
+template <class FT, class F1, class F2, class F3>
+void for_each_team_and_items(sycl::queue& q, std::size_t n, std::size_t local_words, FT ft, std::size_t n1, F1 f1,
+                             std::size_t n2, F2 f2, std::size_t n3, F3 f3) {
+    const std::size_t g0 = (n + TEAMS - 1) / TEAMS * (TEAMS * TEAM), g1 = whole_groups(n1), g2 = whole_groups(n2),
+                      g3 = whole_groups(n3);
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<std::uint16_t, 1> local(sycl::range<1>(TEAMS * local_words), h);
+        h.parallel_for(sycl::nd_range<1>(g0 + g1 + g2 + g3, HASH_GROUP), [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
+            const std::size_t i = it.get_global_id(0);
+            if (i < g0) {
+                const unsigned t = static_cast<unsigned>(it.get_local_id(0)) / TEAM;
+                const std::size_t op = it.get_group(0) * TEAMS + t;
+                ft(Team{it, op < n ? op : n - 1, static_cast<unsigned>(it.get_local_id(0)) % TEAM, op < n,
+                        &local[t * local_words]});
+            } else if (i < g0 + g1) {
+                if (i - g0 < n1) f1(i - g0);
+            } else if (i < g0 + g1 + g2) {
+                if (i - g0 - g1 < n2) f2(i - g0 - g1);
+            } else if (i - g0 - g1 - g2 < n3) {
+                f3(i - g0 - g1 - g2);
+            }
+        });
+    });
+}
+
+// The work-item of sample_matrix: entry t of the matrices
+template <class P, bool Transposed>
+auto sample_matrix_item(const std::uint8_t* rho_base, std::size_t rho_stride, std::uint16_t* matrix) {
+    constexpr unsigned k = P::k;
+    return [=](std::size_t t) OPQC_KERNEL_INLINE {
+        const std::size_t op = t / (k * k);
+        const unsigned e = static_cast<unsigned>(t % (k * k)), i = e / k, j = e % k;
+        const std::uint64_t indices = Transposed ? (i | j << 8) : (j | i << 8);
+        const std::uint8_t* rho = rho_base + op * rho_stride;
+        std::uint64_t s[25];
+        absorb<SHAKE128_RATE_WORDS, 4>(s, [&](unsigned w) { return load64(rho + 8 * w); });
+        pad_and_permute<SHAKE128_RATE_WORDS, 4>(s, indices, 2, OPQC_SHAKE_SUFFIX);
+        auto* out = reinterpret_cast<sycl::vec<std::uint32_t, 4>*>(matrix + t * MLKEM_N);
+        std::uint64_t lo = 0, hi = 0;
+        unsigned count = 0;
+        const auto accept = [&](std::uint16_t d) {
+            const unsigned p = count % 8;
+            const std::uint64_t v = static_cast<std::uint64_t>(d) << (16 * (p % 4));
+            if (p < 4) lo |= v;
+            else hi |= v;
+            if (p == 7) {
+                out[count / 8] = sycl::vec<std::uint32_t, 4>(
+                        static_cast<std::uint32_t>(lo), static_cast<std::uint32_t>(lo >> 32),
+                        static_cast<std::uint32_t>(hi), static_cast<std::uint32_t>(hi >> 32));
+                lo = hi = 0;
+            }
+            count++;
+        };
+        for (;;) {
+#pragma unroll
+            for (unsigned c = 0; c < 56; c++) {
+                const auto byte = [&](unsigned o) { return static_cast<std::uint8_t>(s[o / 8] >> (8 * (o % 8))); };
+                std::uint16_t d1, d2;
+                mlkem_sample_ntt_candidates(&d1, &d2, byte(3 * c), byte(3 * c + 1), byte(3 * c + 2));
+                if (d1 < MLKEM_Q && count < MLKEM_N) accept(d1);
+                if (d2 < MLKEM_Q && count < MLKEM_N) accept(d2);
+            }
+            if (count == MLKEM_N) break;
+            opqc_keccak_f1600(s);
+        }
+    };
+}
+
+// The work-item of prf for the polynomials 0 .. count - 1 of each operation, with the nonce of each its index:
+// eta1 for the first eta1_count of them and eta2 for the others
+template <class P>
+auto prf_item(const Workspace& ws, unsigned count, unsigned eta1_count) {
+    constexpr unsigned polys = 2 * P::k + 1, max_eta = P::eta1 > P::eta2 ? P::eta1 : P::eta2;
+    const std::uint8_t* seeds = ws.seeds;
+    std::uint8_t* out_base = ws.prf;
+    return [=](std::size_t t) OPQC_KERNEL_INLINE {
+        const std::size_t op = t / count;
+        const unsigned p = static_cast<unsigned>(t % count);
+        const unsigned words = 8 * (p < eta1_count ? P::eta1 : P::eta2);   // 64 eta bytes
+        const std::uint8_t* seed = seeds + op * 64 + 32;
+        std::uint64_t s[25];
+        absorb<SHAKE256_RATE_WORDS, 4>(s, [&](unsigned i) { return load64(seed + 8 * i); });
+        pad_and_permute<SHAKE256_RATE_WORDS, 4>(s, p & 0xFF, 1, OPQC_SHAKE_SUFFIX);
+        std::uint8_t* out = out_base + (op * polys + p) * prf_stride<P>;
+#pragma unroll
+        for (unsigned w = 0; w < 8 * max_eta; w++) {
+            if (w == SHAKE256_RATE_WORDS && words > SHAKE256_RATE_WORDS) opqc_keccak_f1600(s);
+            if (w < words) store64(out + 8 * w, s[w % SHAKE256_RATE_WORDS]);
+        }
+    };
+}
+
+// y, then e1 and e2, of Encaps and Decaps: one launch, or the library's two
+template <class P>
+void prf_stage(sycl::queue& q, const Workspace& ws, std::size_t n, unsigned variant) {
+    constexpr unsigned k = P::k;
+    if (variant & PRF_ONCE) {
+        for_each_item(q, n * (2 * k + 1), prf_item<P>(ws, 2 * k + 1, k));
+    } else {
+        prf<P, P::eta1>(q, ws, 0, 0, k, n);
+        prf<P, P::eta2>(q, ws, k, k, k + 1, n);
+    }
+}
+
+// Encaps: H(ek), then (K, r) <- G(m || H(ek)), in one work-item (hash_ek and encaps_seed)
+template <class P>
+auto encaps_hash_item(const Workspace& ws, const std::uint8_t* ek_base, const std::uint8_t* m) {
+    constexpr unsigned words = Sizes<P>::ek / 8;
+    std::uint8_t* seeds = ws.seeds;
+    return [=](std::size_t op) OPQC_KERNEL_INLINE {
+        const std::uint8_t* ek = ek_base + op * Sizes<P>::ek;
+        std::uint64_t s[25];
+        absorb<SHA3_256_RATE_WORDS, words>(s, [&](unsigned i) { return load64(ek + 8 * i); });
+        pad_and_permute<SHA3_256_RATE_WORDS, words>(s, 0, 0, OPQC_SHA3_SUFFIX);
+        const std::uint64_t h[4] = {s[0], s[1], s[2], s[3]};
+        absorb<SHA3_512_RATE_WORDS, 8>(s, [&](unsigned i) { return i < 4 ? load64(m + op * 32 + 8 * i) : h[i - 4]; });
+        pad_and_permute<SHA3_512_RATE_WORDS, 8>(s, 0, 0, OPQC_SHA3_SUFFIX);
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) store64(seeds + op * 64 + 8 * i, s[i]);
+    };
+}
+
+// Decaps: the hash check of Section 7.3 and K-bar <- J(z || c) need nothing of the decrypted message, nor
+// each other: a work-item for each (the first and the last third of decaps_hash)
+template <class P>
+auto decaps_check_item(const Workspace& ws, const std::uint8_t* dk_base) {
+    using S = Sizes<P>;
+    const Workspace w = ws;
+    return [=](std::size_t op) OPQC_KERNEL_INLINE {
+        const std::uint8_t* ek = dk_base + op * S::dk + S::dk_pke;
+        const std::uint8_t* h = ek + S::ek;
+        std::uint64_t s[25];
+        absorb<SHA3_256_RATE_WORDS, S::ek / 8>(s, [&](unsigned i) { return load64(ek + 8 * i); });
+        pad_and_permute<SHA3_256_RATE_WORDS, S::ek / 8>(s, 0, 0, OPQC_SHA3_SUFFIX);
+        std::uint64_t diff = 0;
+#pragma unroll
+        for (unsigned i = 0; i < 4; i++) diff |= s[i] ^ load64(h + 8 * i);
+        w.dk_check[op] = diff == 0 ? 0 : OPQC_SYCL_MLKEM_INVALID_SK;   // public
+    };
+}
+template <class P>
+auto decaps_reject_item(const Workspace& ws, const std::uint8_t* dk_base, const std::uint8_t* c_base) {
+    using S = Sizes<P>;
+    const Workspace w = ws;
+    return [=](std::size_t op) OPQC_KERNEL_INLINE {
+        const std::uint8_t* z = dk_base + op * S::dk + S::dk_pke + S::ek + 32;
+        const std::uint8_t* c = c_base + op * S::ct;
+        std::uint64_t s[25];
+        constexpr unsigned zc = 4 + S::ct / 8;
+        absorb<SHAKE256_RATE_WORDS, zc>(s, [&](unsigned i) { return i < 4 ? load64(z + 8 * i) : load64(c + 8 * (i - 4)); });
+        pad_and_permute<SHAKE256_RATE_WORDS, zc>(s, 0, 0, OPQC_SHAKE_SUFFIX);
+#pragma unroll
+        for (unsigned i = 0; i < 4; i++) store64(w.kbar + op * 32 + 8 * i, s[i]);
+    };
+}
+
+// Decaps: (K', r') <- G(m' || h), the middle third of decaps_hash, behind decrypt
+template <class P>
+void decaps_seed(sycl::queue& q, const Workspace& ws, const std::uint8_t* dk_base, std::size_t n) {
+    using S = Sizes<P>;
+    const Workspace w = ws;
+    for_each_item(q, n, [=](std::size_t op) {
+        const std::uint8_t* h = dk_base + op * S::dk + S::dk_pke + S::ek;
+        std::uint64_t s[25];
+        absorb<SHA3_512_RATE_WORDS, 8>(s, [&](unsigned i) {
+            return i < 4 ? load64(w.msg + op * 32 + 8 * i) : load64(h + 8 * (i - 4));
+        });
+        pad_and_permute<SHA3_512_RATE_WORDS, 8>(s, 0, 0, OPQC_SHA3_SUFFIX);
+#pragma unroll
+        for (unsigned i = 0; i < 8; i++) store64(w.seeds + op * 64 + 8 * i, s[i]);
+    });
+}
+
+// The team of decrypt
+template <class P>
+auto decrypt_team(const Workspace& ws, const std::uint8_t* c_base, const std::uint8_t* dk_base) {
+    using S = Sizes<P>;
+    constexpr unsigned k = P::k, du = P::du, dv = P::dv;
+    std::uint8_t* msg = ws.msg;
+    return [=](const Team& t) OPQC_KERNEL_INLINE {
+        std::uint16_t* u = t.local;
+        std::uint16_t* x = t.local + k * MLKEM_N;
+        const std::uint8_t* c = buffer(c_base) + t.op * S::ct;
+        const std::uint8_t* dk = buffer(dk_base) + t.op * S::dk;
+        const unsigned g = t.g;
+        for (unsigned i = 0; i < k; i++) {
+            std::uint16_t chunk[8];
+            mlkem_byte_decode8(chunk, c + 32 * du * i + du * g, du);
+#pragma unroll
+            for (unsigned j = 0; j < 8; j++) chunk[j] = mlkem_decompress(chunk[j], du);
+            store_chunk(u + i * MLKEM_N, chunk, g);
+        }
+        t.barrier();
+        ntt(t, u, k);
+        std::uint16_t chunk[8];
+        {
+            std::uint16_t s_hat[k][8];
+#pragma unroll
+            for (unsigned i = 0; i < k; i++) mlkem_byte_decode8(s_hat[i], dk + 384 * i + 12 * g, 12);
+            dot_chunk<k>(chunk, g, [&](unsigned j, unsigned i) { return s_hat[j][i]; },
+                         [&](unsigned j, unsigned i) { return u[j * MLKEM_N + 8 * g + i]; });
+        }
+        store_chunk(x, chunk, g);
+        t.barrier();
+        invntt(t, x, 1);
+        std::uint16_t v_prime[8];
+        mlkem_byte_decode8(v_prime, c + S::c1 + dv * g, dv);
+#pragma unroll
+        for (unsigned j = 0; j < 8; j++) v_prime[j] = mlkem_decompress(v_prime[j], dv);
+        load_chunk(chunk, x, g);
+#pragma unroll
+        for (unsigned j = 0; j < 8; j++) chunk[j] = mlkem_compress(mlkem_sub(v_prime[j], chunk[j]), 1);
+        std::uint8_t byte[1];
+        mlkem_byte_encode8(byte, chunk, 1);
+        if (t.active) msg[t.op * 32 + g] = byte[0];
+        clear_local(t, k + 1);
+    };
+}
+
+template <class P>
+void keygen(sycl::queue& q, const Workspace& ws, std::uint8_t* ek, std::uint8_t* dk, const std::uint8_t* coins,
+            std::size_t n, unsigned variant) {
+    using S = Sizes<P>;
+    constexpr unsigned k = P::k;
+    keygen_seed<P>(q, ws, coins, n);
+    if (variant & SIDE_BY_SIDE) {
+        for_each_item_2(q, n * k * k, sample_matrix_item<P, false>(ws.seeds, 64, ws.matrix), n * 2 * k,
+                        prf_item<P>(ws, 2 * k, 2 * k));
+    } else {
+        sample_matrix<P, false>(q, ws.seeds, 64, ws.matrix, n);
+        prf<P, P::eta1>(q, ws, 0, 0, 2 * k, n);
+    }
+    keygen_arith<P>(q, ws, coins, ek, dk, n);
+    hash_ek<P>(q, ek, S::ek, dk + S::dk_pke + S::ek, S::dk, n);
+}
+
+template <class P>
+void encaps(sycl::queue& q, const Workspace& ws, std::uint8_t* c, std::uint8_t* ss, const std::uint8_t* ek,
+            const std::uint8_t* m, std::int32_t* status, std::size_t n, unsigned variant) {
+    using S = Sizes<P>;
+    constexpr unsigned k = P::k;
+    if (variant & SIDE_BY_SIDE) {
+        for_each_item_2(q, n, encaps_hash_item<P>(ws, ek, m), n * k * k,
+                        sample_matrix_item<P, true>(ek + 384 * k, S::ek, ws.matrix));
+    } else {
+        hash_ek<P>(q, ek, S::ek, ws.hek, 32, n);
+        encaps_seed(q, ws, m, n);
+        sample_matrix<P, true>(q, ek + 384 * k, S::ek, ws.matrix, n);
+    }
+    prf_stage<P>(q, ws, n, variant);
+    encrypt<P, false>(q, ws, ek, m, c, ss, status, n);
+}
+
+template <class P>
+void decaps(sycl::queue& q, const Workspace& ws, std::uint8_t* ss, const std::uint8_t* c, const std::uint8_t* dk,
+            std::int32_t* status, std::size_t n, unsigned variant) {
+    using S = Sizes<P>;
+    constexpr unsigned k = P::k;
+    const std::uint8_t* ek = dk + S::dk_pke;
+    if (variant & SIDE_BY_SIDE) {
+        for_each_team_and_items(q, n, (k + 1) * MLKEM_N, decrypt_team<P>(ws, c, dk), n, decaps_check_item<P>(ws, dk),
+                                n, decaps_reject_item<P>(ws, dk, c), n * k * k,
+                                sample_matrix_item<P, true>(ek + 384 * k, S::dk, ws.matrix));
+        decaps_seed<P>(q, ws, dk, n);
+    } else {
+        decrypt<P>(q, ws, c, dk, n);
+        decaps_hash<P>(q, ws, dk, c, status, n);
+        sample_matrix<P, true>(q, ek + 384 * k, S::dk, ws.matrix, n);
+    }
+    prf_stage<P>(q, ws, n, variant);
+    encrypt<P, true>(q, ws, ek, ws.msg, const_cast<std::uint8_t*>(c), ss, status, n);
+}
+
+} // namespace experiment
+#endif // OPENPQC_MLKEM_SYCL_EXPERIMENTS
+
 // The pair-wise consistency check of FIPS 203, Section 7.1, item 4, of the n key pairs at ek and dk, with the
 // random values m (32 bytes per pair): (K, c) <- Encaps_internal(ek, m), K' <- Decaps_internal(dk, c), and the
 // pair passes only if K == K'. The device's Encaps and Decaps also make the checks of Sections 7.2 and 7.3, and a
@@ -782,6 +1095,55 @@ void keygen_pct(sycl::queue& q, const Workspace& ws, const std::uint8_t* ek, con
     });
 }
 
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+namespace experiment {
+
+// keygen_pct with the Encaps and Decaps of a launch variant: the same fills, verdicts and count
+template <class P>
+void keygen_pct(sycl::queue& q, const Workspace& ws, const std::uint8_t* ek, const std::uint8_t* dk,
+                const std::uint8_t* m, std::size_t n, unsigned variant) {
+    q.fill(ws.pct_status, std::int32_t{OPENPQC_ERR_PCT}, 2 * n);
+    q.memset(ws.pct_k, 0x00, 32 * n);
+    q.memset(ws.pct_k + 32 * n, 0xFF, 32 * n);
+    encaps<P>(q, ws, ws.pct_ct, ws.pct_k, ek, m, ws.pct_status, n, variant);
+    decaps<P>(q, ws, ws.pct_k + 32 * n, ws.pct_ct, dk, ws.pct_status + n, n, variant);
+    const Workspace w = ws;
+    for_each_item(q, n, [=](std::size_t op) {
+        const std::uint8_t* K = w.pct_k + op * 32;
+        const std::uint8_t* K_prime = w.pct_k + (n + op) * 32;
+        std::uint32_t diff = 0;
+#pragma unroll
+        for (unsigned i = 0; i < 32; i++) diff |= static_cast<std::uint32_t>(K[i] ^ K_prime[i]);
+        const bool passed = diff == 0 && w.pct_status[op] == 0 && w.pct_status[n + op] == 0;
+        w.pct_status[op] = passed ? 0 : std::int32_t{OPENPQC_ERR_PCT};
+        if (passed) {
+            sycl::atomic_ref<std::uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space>(w.pct_passes[0])
+                    .fetch_add(1u);
+        }
+    });
+}
+
+// The variant a new context starts with: the value of OPENPQC_MLKEM_SYCL_EXPERIMENT in the environment (0 to 3),
+// so that a program that never calls opqc_sycl_mlkem_set_experiment runs on a variant, the test suite above all;
+// 0 without it. The process says once on stderr which variant its contexts start with, or that the value is
+// ignored, so that the log of a run shows which tests ran on it.
+inline unsigned initial_variant() {
+    const char* s = std::getenv("OPENPQC_MLKEM_SYCL_EXPERIMENT");
+    if (!s || s[0] == '\0') return 0;
+    const bool valid = s[0] >= '0' && s[0] <= '0' + static_cast<int>(PRF_ONCE | SIDE_BY_SIDE) && s[1] == '\0';
+    const unsigned variant = valid ? static_cast<unsigned>(s[0] - '0') : 0;
+    static std::atomic_flag said = ATOMIC_FLAG_INIT;
+    if (!said.test_and_set()) {
+        if (valid) std::fprintf(stderr, "openpqc_mlkem_sycl: contexts start with launch variant %u\n", variant);
+        else std::fprintf(stderr, "openpqc_mlkem_sycl: OPENPQC_MLKEM_SYCL_EXPERIMENT is not 0 to 3: ignored\n");
+    }
+    return variant;
+}
+
+} // namespace experiment
+#endif // OPENPQC_MLKEM_SYCL_EXPERIMENTS
+
 } // namespace
 } // namespace openpqc::mlkem::gpu
 
@@ -806,6 +1168,10 @@ struct opqc_sycl_mlkem : openpqc::gpu::Context<openpqc::mlkem::gpu::SECTIONS> {
     int level;
     Workspace ws{};
     std::unordered_map<void*, Allocation> allocations;   // under the lock
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+    unsigned experiment = 0;   // the launch variant the calls run (set_variant); 0: the library's launches
+    bool on_gpu = false;       // info::device::device_type is gpu
+#endif
 
     opqc_sycl_mlkem(const sycl::device& dev, int lvl, std::size_t batch, const sycl::context* app)
         : openpqc::gpu::Context<openpqc::mlkem::gpu::SECTIONS>(dev, batch, app), level(lvl) {}
@@ -818,6 +1184,16 @@ using openpqc::gpu::Lock;
 using openpqc::mlkem::gpu::DECAPS_SECRETS;
 using openpqc::mlkem::gpu::ENCAPS_SECRETS;
 using openpqc::mlkem::gpu::KEYGEN_SECRETS;
+
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+// The launch variant that the context's calls run from now on: `variant`, with SIDE_BY_SIDE only on a GPU.
+// Stages that share a launch keep a GPU busy that the library's launches leave idle; on the one CPU device
+// tried, AdaptiveCpp's OpenMP host device, they made calls of 512 operations and more slower (ML-KEM-768
+// Decaps of 4,096: 2.2 times the library's time), though calls of up to 32 faster. PRF_ONCE was never slower.
+void set_variant(opqc_sycl_mlkem* ctx, unsigned variant) {
+    ctx->experiment = ctx->on_gpu ? variant : variant & ~openpqc::mlkem::gpu::experiment::SIDE_BY_SIDE;
+}
+#endif
 
 // Zeroizes the given secret workspace sections of the first `ops` operations; the memsets are
 // queued behind the operation that used them.
@@ -922,6 +1298,13 @@ int keygen_chunks(opqc_sycl_mlkem* ctx, std::uint8_t* pk, std::uint8_t* sk, cons
     return chunked(ctx, n, KEYGEN_SECRETS, [&](std::size_t off, std::size_t m) {
         with_level(ctx->level, [&](auto p) {
             using P = decltype(p);
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+            if (ctx->experiment != 0) {
+                gpu::experiment::keygen<P>(ctx->queue, ctx->ws, pk + off * Sizes<P>::ek, sk + off * Sizes<P>::dk,
+                                           coins + off * 64, m, ctx->experiment);
+                return;
+            }
+#endif
             gpu::keygen<P>(ctx->queue, ctx->ws, pk + off * Sizes<P>::ek, sk + off * Sizes<P>::dk, coins + off * 64, m);
         });
     });
@@ -931,6 +1314,13 @@ int encaps_chunks(opqc_sycl_mlkem* ctx, std::uint8_t* ct, std::uint8_t* ss, cons
     return chunked(ctx, n, ENCAPS_SECRETS, [&](std::size_t off, std::size_t m) {
         with_level(ctx->level, [&](auto p) {
             using P = decltype(p);
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+            if (ctx->experiment != 0) {
+                gpu::experiment::encaps<P>(ctx->queue, ctx->ws, ct + off * Sizes<P>::ct, ss + off * 32,
+                                           pk + off * Sizes<P>::ek, coins + off * 32, status + off, m, ctx->experiment);
+                return;
+            }
+#endif
             gpu::encaps<P>(ctx->queue, ctx->ws, ct + off * Sizes<P>::ct, ss + off * 32, pk + off * Sizes<P>::ek,
                            coins + off * 32, status + off, m);
         });
@@ -941,6 +1331,13 @@ int decaps_chunks(opqc_sycl_mlkem* ctx, std::uint8_t* ss, const std::uint8_t* ct
     return chunked(ctx, n, DECAPS_SECRETS, [&](std::size_t off, std::size_t m) {
         with_level(ctx->level, [&](auto p) {
             using P = decltype(p);
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+            if (ctx->experiment != 0) {
+                gpu::experiment::decaps<P>(ctx->queue, ctx->ws, ss + off * 32, ct + off * Sizes<P>::ct,
+                                           sk + off * Sizes<P>::dk, status + off, m, ctx->experiment);
+                return;
+            }
+#endif
             gpu::decaps<P>(ctx->queue, ctx->ws, ss + off * 32, ct + off * Sizes<P>::ct, sk + off * Sizes<P>::dk,
                            status + off, m);
         });
@@ -979,6 +1376,15 @@ int pct_call(opqc_sycl_mlkem* ctx, const std::uint8_t* pk, const std::uint8_t* s
             const std::uint8_t* dk = sk + (off + o) * s.dk;
             const std::uint8_t* m_chunk = m + o * 32;
             with_level(ctx->level, [&]([[maybe_unused]] auto p) {
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+                if constexpr (gpu::KEYGEN_PCT) {
+                    if (ctx->experiment != 0) {
+                        gpu::experiment::keygen_pct<decltype(p)>(ctx->queue, ctx->ws, ek, dk, m_chunk, c,
+                                                                 ctx->experiment);
+                        return;
+                    }
+                }
+#endif
                 if constexpr (gpu::KEYGEN_PCT)   // no device code of the test in a build without it
                     gpu::keygen_pct<decltype(p)>(ctx->queue, ctx->ws, ek, dk, m_chunk, c);
             });
@@ -1220,6 +1626,10 @@ int create_context(opqc_sycl_mlkem** out, int level, std::size_t max_batch, int 
                             reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)),
                             reinterpret_cast<std::uint32_t*>(extra),
                             reinterpret_cast<std::uint32_t*>(extra) + 1};
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+        ctx->on_gpu = dev.is_gpu();
+        set_variant(ctx.get(), gpu::experiment::initial_variant());   // before the self-test, which then runs on it
+#endif
 #if OPQC_MLKEM_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
         if (rc != 0) return rc;
@@ -1289,6 +1699,16 @@ extern "C" int opqc_sycl_mlkem_dec(opqc_sycl_mlkem* ctx, std::uint8_t* ss, const
     const bool ok = n == 0 || (usable(ctx, ss) && usable(ctx, ct) && usable(ctx, sk));
     return status_call(ctx, status, n, ok, {{ss, 32}}, [&] { return decaps_chunks(ctx, ss, ct, sk, status, n); });
 }
+
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+// The launch variant of the context's later calls (openpqc_mlkem_sycl.h)
+extern "C" int opqc_sycl_mlkem_set_experiment(opqc_sycl_mlkem* ctx, unsigned variant) {
+    if (!ctx || variant > (gpu::experiment::PRF_ONCE | gpu::experiment::SIDE_BY_SIDE)) return -1;
+    const Lock lock(ctx->mutex);
+    set_variant(ctx, variant);
+    return 0;
+}
+#endif
 
 // Memory (Core/sycl/opqc_sycl_context.hpp). Every buffer handed out is remembered with its size,
 // so that free can overwrite it: a buffer that held dk, K or coins would otherwise come back with

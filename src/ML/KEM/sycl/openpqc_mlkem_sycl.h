@@ -243,6 +243,17 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mlkem_memcpy(opqc_sycl_mlkem *ctx, voi
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mlkem_memcpy_async(opqc_sycl_mlkem *ctx, void *dst, const void *src,
                                                              size_t bytes);
 
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+/* Experiments (a build with OPENPQC_PERF_EXPERIMENTS): the launches of the context's later calls, the sum of
+ * 1 (the PRF outputs of Encaps and Decaps in one launch for two) and 2 (stages that do not depend on each
+ * other in one launch); 0: the library's launches. 2 is taken on GPU devices only: on another device the
+ * context keeps the library's launches for it (a CPU device was slower with it in large calls), and the
+ * call still returns 0. A new context starts with the value of
+ * OPENPQC_MLKEM_SYCL_EXPERIMENT in the environment (0 to 3; the process says so once on stderr), with 0
+ * without it. Every variant gives the same bytes. Returns 0, or -1 for NULL or another value. */
+OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mlkem_set_experiment(opqc_sycl_mlkem *ctx, unsigned variant);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
