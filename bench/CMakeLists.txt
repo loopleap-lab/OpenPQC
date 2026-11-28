@@ -160,4 +160,11 @@ if(OPENPQC_PERF_EXPERIMENTS AND OPENPQC_HAVE_SYCL)
     add_executable(exp_launch_sycl gpu/exp_launch_sycl.cpp)
     target_link_libraries(exp_launch_sycl PRIVATE OpenPQC::sycl OpenPQC::openpqc ${CMAKE_DL_LIBS})
     target_compile_features(exp_launch_sycl PRIVATE cxx_std_20)
+
+    # SLH-DSA verification with the backend's variants (opqc_sycl_slhdsa_set_experiment), and their check against
+    # the CPU library's verdicts
+    add_executable(exp_slhdsa_verify_sycl gpu/exp_slhdsa_verify_sycl.cpp)
+    target_link_libraries(exp_slhdsa_verify_sycl PRIVATE openpqc_slhdsa_sycl openpqc_slhdsa Threads::Threads
+                                                         ${CMAKE_DL_LIBS})
+    target_compile_features(exp_slhdsa_verify_sycl PRIVATE cxx_std_20)
 endif()

@@ -1527,7 +1527,8 @@ states the contract):
 ### 10.6 SLH-DSA
 
 The baseline (§12) is built so that each of the planned experiments is a compile-time variant of one stage or of the
-sequence of stages. None has been run. In the order the baseline's measurements recommend, with the gains **estimated**
+sequence of stages. None has been run, except a first form of E5 in experiment builds (`OPENPQC_PERF_EXPERIMENTS`;
+`src/SLH/DSA/README.md`, Experiments). In the order the baseline's measurements recommend, with the gains **estimated**
 from its stage profile (DPC++ RTX, Sign at f batch 512 / s batch 64), the hash-call counts and estimates from the
 literature, not measured:
 

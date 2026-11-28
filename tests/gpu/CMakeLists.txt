@@ -88,8 +88,8 @@ if(OPENPQC_HAVE_SYCL)
             set_tests_properties(mlkem_sycl_variant${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800
                                  ENVIRONMENT OPENPQC_MLKEM_SYCL_EXPERIMENT=${variant})
         endforeach()
-        add_test(NAME gpu_api_variant3 COMMAND test_gpu_api)
-        set(_openpqc_variant3 OPENPQC_MLKEM_SYCL_EXPERIMENT=3)
+        add_test(NAME gpu_api_variant3 COMMAND test_gpu_api)   # also on SLH-DSA's (below)
+        set(_openpqc_variant3 OPENPQC_MLKEM_SYCL_EXPERIMENT=3 OPENPQC_SLHDSA_SYCL_EXPERIMENT=3)
         set_tests_properties(gpu_api_variant3 PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 3600
                              ENVIRONMENT "${_openpqc_variant3}")
         if(OPENPQC_BUILD_BENCHMARKS)   # the program is built with the benchmarks
@@ -140,6 +140,27 @@ if(OPENPQC_HAVE_SYCL)
     target_compile_features(test_slhdsa_sycl PRIVATE cxx_std_20)
     add_test(NAME slhdsa_sycl COMMAND test_slhdsa_sycl)
     set_tests_properties(slhdsa_sycl PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;slow" TIMEOUT 7200)
+
+    # A build with OPENPQC_PERF_EXPERIMENTS: the same test once more on each variant of Verify (its own launch
+    # size, a team of work-items per signature, both), which a new context then starts with
+    # (OPENPQC_SLHDSA_SYCL_EXPERIMENT; the process says so on stderr), create's self-test included.
+    # slhdsa_sycl_variants: every variant, with every team size, against the CPU library's verdicts on signatures
+    # changed in every chain value and path node, in calls of one and of several launches
+    # (bench/gpu/exp_slhdsa_verify_sycl.cpp, "check"). The white-box tests below compile the backend without the
+    # variants: none runs with injected faults, and KeyGen's pair-wise consistency test keeps the library's Verify.
+    if(OPENPQC_PERF_EXPERIMENTS)
+        foreach(variant IN ITEMS 1 2 3)
+            add_test(NAME slhdsa_sycl_variant${variant} COMMAND test_slhdsa_sycl)
+            set_tests_properties(slhdsa_sycl_variant${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;slow"
+                                 TIMEOUT 7200 ENVIRONMENT OPENPQC_SLHDSA_SYCL_EXPERIMENT=${variant})
+        endforeach()
+        # (timed on one device only: 3 minutes for the twelve sets on an RTX 2080 SUPER with DPC++, 0.65 times
+        # slhdsa_sycl there, whose TIMEOUT it therefore takes)
+        if(OPENPQC_BUILD_BENCHMARKS)   # the program is built with the benchmarks
+            add_test(NAME slhdsa_sycl_variants COMMAND exp_slhdsa_verify_sycl check)
+            set_tests_properties(slhdsa_sycl_variants PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;slow" TIMEOUT 7200)
+        endif()
+    endif()
 
     # SLH-DSA when the device work fails, by fault injection: a white-box test that compiles the backend's source
     # itself (two parameter sets, whatever OPENPQC_SLHDSA_SYCL_SETS says), so it does not link openpqc_slhdsa_sycl,

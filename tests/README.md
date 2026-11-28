@@ -165,8 +165,11 @@ its contract with the module's state; `core_sycl` (the helpers the backends shar
 
 A build with `OPENPQC_PERF_EXPERIMENTS` adds `mlkem_sycl_variant1` to `mlkem_sycl_variant3` and `gpu_api_variant3`
 (`mlkem_sycl` and `gpu_api` on the launch variants of ML-KEM's backend, chosen with `OPENPQC_MLKEM_SYCL_EXPERIMENT`)
-and `mlkem_sycl_variants` (every variant against the library's launches, byte for byte). The fault-injection tests
-compile the backends without the variants and do not run on them.
+and `mlkem_sycl_variants` (every variant against the library's launches, byte for byte). For SLH-DSA it adds
+`slhdsa_sycl_variant1` to `slhdsa_sycl_variant3` (`slhdsa_sycl` on the variants of Verify, chosen with
+`OPENPQC_SLHDSA_SYCL_EXPERIMENT`, which `gpu_api_variant3` sets too) and `slhdsa_sycl_variants` (every variant and
+team size against the CPU library's verdicts). The fault-injection tests compile the backends without the
+variants and do not run on them.
 
 ## CI presets
 

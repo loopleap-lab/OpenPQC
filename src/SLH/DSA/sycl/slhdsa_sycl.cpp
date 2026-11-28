@@ -35,6 +35,11 @@
 
 #include <algorithm>
 #include <array>
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#endif
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -1120,6 +1125,220 @@ void verify_ht(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Key
     });
 }
 
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+// ------------------------------------------------------------------ Verify's variants (experiments)
+
+// Other launches for the same verdicts (experiment E5 of docs/GPU_ACCELERATION.md, Section 10.6), in a build with
+// OPENPQC_PERF_EXPERIMENTS: chosen per context with opqc_sycl_slhdsa_set_experiment, or for every new context
+// with OPENPQC_SLHDSA_SYCL_EXPERIMENT in the environment. The sum of:
+//   VERIFY_LAUNCH  a launch of Verify holds as many signatures as the workspace has room for in Verify's own
+//                  sections (verify_room, with the C API), not max_batch: most of the workspace is Sign's
+//   VERIFY_TEAM    verify_fors_one_h and verify_ht_team in place of verify_fors and verify_ht: a team of
+//                  work-items per signature, the more the fewer signatures the launch has (team_for), each with
+//                  its chains of a layer in one loop. verify_ht's one work-item runs the 2,000 to 9,000 hash
+//                  calls of a signature one after the other, however idle the device is, and waits in every
+//                  chain for the longest of its warp
+// KeyGen's pair-wise consistency test keeps the library's Verify (keygen_pct).
+namespace experiment {
+
+constexpr unsigned VERIFY_LAUNCH = 1, VERIFY_TEAM = 2, ALL = VERIFY_LAUNCH | VERIFY_TEAM;
+constexpr unsigned MAX_TEAM = 128;   // the largest team size taken; a team has at most len work-items
+
+// The teams in a work-group of verify_ht_team: at most 32, in work-groups of at most `most` work-items (the
+// context's verify_group: VERIFY_GROUP or what the device allows, whichever is less; a team has at most `most`
+// work-items). The first work-items of the teams are the first of the work-group, so that the steps that one
+// work-item of a team does alone keep one warp of an NVIDIA GPU busy, with up to 32 teams in it, and not a warp
+// of every team. More teams or larger work-groups cost time there: the work-group waits for its slowest team at
+// every barrier, and a work-group runs on one streaming multiprocessor, so that large ones leave others idle in
+// a small launch (teams of one in work-groups of 256: a launch of 512 signatures took 20.8 ms, not 13.5 ms, on an
+// RTX 2080 SUPER). VERIFY_GROUP 256: with up to 255 registers a thread, a larger work-group may not fit a
+// multiprocessor.
+constexpr unsigned VERIFY_GROUP = 256;
+constexpr unsigned teams_per_group(unsigned team, unsigned most) { return most / team < 32 ? most / team : 32; }
+static_assert(teams_per_group(128, 256) == 2 && teams_per_group(1, 256) == 32 && teams_per_group(35, 256) == 7 &&
+              teams_per_group(35, 37) == 1 && teams_per_group(3, 37) == 12 && teams_per_group(1, 1) == 1);
+
+// DIGITS per signature for verify_ht_team: the len digits of one layer, then the order of its chains
+// (chain_order), len words each (verify_ht's stride, Space::digits, has room for both: d >= 2)
+template <class P>
+constexpr std::size_t verify_digits = round_up(8 * Sizes<P>::len, 64);
+
+// The work-items per signature in a launch of `count` signatures, where `items` work-items fill the device and
+// a layer has len chains: a work-item per chain while that takes at most a quarter of the device (the shortest
+// layers; beyond, the work-items that wait for the longest chain are missed), else the largest of 16, 8 and 4
+// with which the launch has at most `items` work-items, and 4 for every larger launch. As measured on an RTX
+// 2080 SUPER (bench/gpu/exp_slhdsa_verify_sycl.cpp), with `items` 1024 per streaming multiprocessor; teams of 4
+// were about 10 % faster there than teams of 1 in the largest launches too (why is not established; larger
+// work-groups for teams of 1 did not close the gap).
+constexpr unsigned team_for(std::size_t count, std::size_t items, unsigned len) {
+    if (count * len <= items / 4) return len;
+    unsigned team = 4;
+    while (team < 16 && 2 * team * count <= items) team *= 2;
+    return team;
+}
+static_assert(team_for(256, 47104, 35) == 35 && team_for(512, 47104, 35) == 16 && team_for(4096, 47104, 35) == 8 &&
+              team_for(8192, 47104, 35) == 4 && team_for(1 << 20, 47104, 35) == 4);
+
+// The order in which a team of `team` work-items (at most len) takes the len chains of a layer, from the
+// layer's digits msg: order[p] = i | msg[i] << 8 for chain i, and work-item g takes the entries g, g + team, ...
+// The chains are sorted by length, the longest first (a counting sort: the counts of the 16 digits in two
+// words, 8 bits each), and dealt out row by row, every other full row backwards, so that the work-items'
+// sums of lengths differ by little: dealt out by their index, one work-item's sum is far above the mean, and
+// the others of its work-group wait for it at the barrier. Public: the digits are.
+template <class P>
+OPQC_KERNEL_INLINE inline void chain_order(std::uint32_t* order, const std::uint32_t* msg, unsigned team) {
+    constexpr unsigned len = Sizes<P>::len;
+    static_assert(Sizes<P>::w == 16 && len < 256, "16 digits, counted in 8 bits each");
+    constexpr std::uint64_t ones = 0x0101010101010101;
+    std::uint64_t lo = 0, hi = 0;   // how many chains have the digit: 0-7 in lo, 8-15 in hi
+    for (unsigned i = 0; i < len; i++) {
+        const std::uint32_t d = msg[i];
+        const std::uint64_t one = std::uint64_t{1} << (8 * (d & 7));
+        lo += d < 8 ? one : 0;
+        hi += d < 8 ? 0 : one;
+    }
+    // the first place of each digit: the chains with a smaller digit, which are longer, come before
+    const std::uint64_t lo_sums = lo * ones, below_8 = lo_sums >> 56;
+    std::uint64_t place_lo = lo_sums << 8, place_hi = ((hi * ones + below_8 * ones) << 8) | below_8;
+    for (unsigned i = 0; i < len; i++) {
+        const std::uint32_t d = msg[i];
+        const unsigned shift = 8 * (d & 7);
+        const auto p = static_cast<std::uint32_t>(((d < 8 ? place_lo : place_hi) >> shift) & 0xFF);
+        const std::uint64_t one = std::uint64_t{1} << shift;
+        place_lo += d < 8 ? one : 0;
+        place_hi += d < 8 ? 0 : one;
+        const std::uint32_t row = p / team, column = p % team;
+        const bool backwards = (row & 1) != 0 && (row + 1) * team <= len;   // not the last row if it is short
+        order[row * team + (backwards ? team - 1 - column : column)] = i | d << 8;
+    }
+}
+
+// verify_ht with a team of work-items per signature (work_items of them, at most len, a chain each, and at most
+// group_most, the largest work-group to use), teams_per_group teams per work-group, and the digits of one layer
+// at a time in DIGITS (digits_stride bytes per signature). For every
+// layer, work-item g of the team computes the ends of its chains (chain_order; Algorithm 8, lines 8-11) in
+// one loop with one call of F per pass and no branch around it: the lengths of the chains differ (w - 1 minus
+// the digits: public), so a loop per chain makes the work-items of a warp wait for the longest of each chain
+// in turn, and this one only for the largest sum. (A chain of length 0 costs one call whose result is not
+// used. With the call under a condition the compiler made two loops of the one again.) Then work-item 0
+// computes the WOTS+ public key (lines 12-15), the root (Algorithm 11, lines 6-18) and the digits of that
+// root, the message of the next layer, with the order of its chains. A barrier of the work-group stands
+// between the two, both ways: what the team shares is in the workspace (DIGITS, ENDS), and every work-item
+// computes its addresses and pointers again after a barrier, so that no array is kept across one. (A team of
+// one shares nothing; without its barriers it was neither faster nor slower.)
+template <class P>
+void verify_ht_team(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Keys keys, std::int32_t* status,
+                    std::size_t n, unsigned work_items, unsigned group_most, std::size_t digits_stride) {
+    using S = Sizes<P>;
+    using Hs = Hashes<P>;
+    using Sp = Space<P>;
+    constexpr unsigned N = P::n, len = S::len;
+    static_assert(verify_digits<P> <= Sp::digits, "the digits and the order fit the library's DIGITS");
+    const Workspace w = ws;
+    const unsigned team = std::min({work_items, len, group_most});
+    const unsigned per_group = teams_per_group(team, group_most);
+    const std::size_t group = std::size_t{per_group} * team, groups = (n + per_group - 1) / per_group;
+    q.parallel_for(sycl::nd_range<1>(groups * group, group), [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
+        const auto local = static_cast<unsigned>(it.get_local_id(0));
+        const unsigned g = local / per_group;   // this work-item in its team: the first work-items lead the group
+        const std::size_t slot = it.get_group(0) * per_group + local % per_group;
+        const bool active = slot < n;      // false in the padding teams of the last work-group
+        const std::size_t op = active ? slot : n - 1;
+        if (active && g == 0) {
+            const Position pos0 = position_of(workspace(w.digest) + op * Sp::digest);
+            std::uint8_t* roots = workspace(w.roots) + op * Sp::roots;
+            Adrs adrs;   // forspkADRS (Algorithm 17, lines 21-23)
+            adrs.set_tree_address(pos0.tree);
+            adrs.set_type_and_clear(FORS_ROOTS);
+            adrs.set_key_pair_address(pos0.leaf);
+            store_node<N>(roots, Hs::template T<P::k>(seed_of(w, keys, op), adrs, roots + Sp::fors_root(0)));   // 24
+            auto* msg = reinterpret_cast<std::uint32_t*>(workspace(w.digits) + op * digits_stride);
+            wots_digits_of<P>(msg, roots);                               // Algorithm 8, lines 1-7, for layer 0
+            chain_order<P>(msg + len, msg, team);
+        }
+        for (unsigned j = 0; j < P::d; j++) {                            // Algorithm 13, lines 3-4 and 5-12
+            sycl::group_barrier(it.get_group());                         // the order of layer j is in DIGITS
+            if (active) {
+                const Position pos = layer_position<P>(position_of(workspace(w.digest) + op * Sp::digest), j);   // 6-7
+                const std::uint8_t* SIG_XMSS = buffer(sig) + op * S::sig + Layout<P>::sig_ht + j * S::xmss_sig;   // 10
+                const auto* order =
+                        reinterpret_cast<const std::uint32_t*>(workspace(w.digits) + op * digits_stride) + len;
+                std::uint8_t* ends = workspace(w.ends) + op * Sp::ends;
+                const Seed seed = seed_of(w, keys, op);
+                Adrs adrs;
+                adrs.set_layer_address(j);                               // 8
+                adrs.set_tree_address(pos.tree);                         // 2, 9
+                adrs.set_type_and_clear(WOTS_HASH);                      // Algorithm 11, line 1
+                adrs.set_key_pair_address(pos.leaf);                     // 2
+                // Algorithm 8, lines 8-11, for this work-item's chains: chain(sig[i], msg[i], w - 1 - msg[i])
+                std::uint32_t place = g, i = order[place] & 0xFF, k = order[place] >> 8;
+                Node<N> tmp = load_node<N>(SIG_XMSS + i * N);
+                for (;;) {
+                    adrs.set_chain_address(i);                           // one step of chain i (Algorithm 5, lines 2-4)
+                    adrs.set_hash_address(k);
+                    const Node<N> next = Hs::F(seed, adrs, tmp);
+                    const bool step = k < S::w - 1;                      // false: the chain has length 0
+#pragma unroll
+                    for (unsigned x = 0; x < N / 8; x++) tmp.v[x] = step ? next.v[x] : tmp.v[x];
+                    k += step ? 1u : 0u;
+                    if (k == S::w - 1) {                                 // its end; the work-item's next chain
+                        store_node<N>(ends + i * N, tmp);
+                        place += team;
+                        if (place >= len) break;
+                        i = order[place] & 0xFF;
+                        k = order[place] >> 8;
+                        tmp = load_node<N>(SIG_XMSS + i * N);
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group());                         // the chain ends of layer j are in ENDS
+            if (active && g == 0) {
+                const Position pos = layer_position<P>(position_of(workspace(w.digest) + op * Sp::digest), j);
+                const std::uint8_t* AUTH =
+                        buffer(sig) + op * S::sig + Layout<P>::sig_ht + j * S::xmss_sig + S::wots_sig;   // Algorithm 11, 4
+                std::uint8_t* roots = workspace(w.roots) + op * Sp::roots;
+                const Seed seed = seed_of(w, keys, op);
+                Adrs adrs;   // wotspkADRS (Algorithm 8, lines 12-14)
+                adrs.set_layer_address(j);
+                adrs.set_tree_address(pos.tree);
+                adrs.set_type_and_clear(WOTS_PK);
+                adrs.set_key_pair_address(pos.leaf);
+                Node<N> node = Hs::template T<len>(seed, adrs, workspace(w.ends) + op * Sp::ends);   // 15
+                adrs.set_type_and_clear(TREE);                           // Algorithm 11, line 6
+                adrs.set_tree_index(pos.leaf);                           // 7
+                for (unsigned k = 0; k < P::h_prime; k++) {              // 8
+                    adrs.set_tree_height(k + 1);                         // 9
+                    const Node<N> a = load_node<N>(AUTH + k * N);
+                    const bool even = ((pos.leaf >> k) & 1) == 0;        // 10 (public)
+                    adrs.set_tree_index(even ? adrs.get_tree_index() / 2 : (adrs.get_tree_index() - 1) / 2);   // 11, 14
+                    Node<N> left, right;   // 12: node || AUTH[k]; 15: AUTH[k] || node (one call of H for both)
+#pragma unroll
+                    for (unsigned x = 0; x < N / 8; x++) {
+                        left.v[x] = even ? node.v[x] : a.v[x];
+                        right.v[x] = even ? a.v[x] : node.v[x];
+                    }
+                    node = Hs::H(seed, adrs, left, right);
+                }
+                store_node<N>(roots + (j + 1) * N, node);                // the message of layer j + 1 (line 11)
+                if (j + 1 < P::d) {
+                    auto* msg = reinterpret_cast<std::uint32_t*>(workspace(w.digits) + op * digits_stride);
+                    wots_digits_of<P>(msg, roots + (j + 1) * N);
+                    chain_order<P>(msg + len, msg, team);
+                } else {   // Algorithm 13, lines 13-17: node = PK.root (whole words; all of it public)
+                    const Node<N> root = load_node<N>(keys.at(op) + keys.pk_root);
+                    std::uint64_t diff = 0;
+#pragma unroll
+                    for (unsigned k = 0; k < N / 8; k++) diff |= node.v[k] ^ root.v[k];
+                    status[op] = diff == 0 ? 0 : OPENPQC_ERR_INVALID_SIGNATURE;
+                }
+            }
+        }
+    });
+}
+
+} // namespace experiment
+#endif // OPENPQC_SLHDSA_SYCL_EXPERIMENTS
+
 // ------------------------------------------------------------------ KeyGen
 
 // SK <- SK.seed || SK.prf || PK.seed || PK.root and PK <- PK.seed || PK.root (Algorithm 18, line 4), with
@@ -1236,6 +1455,83 @@ void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Keys k
     verify_ht<P>(q, ws, sig, keys, status, n);                           // 17 (lines 21-24), 18
     probe("hypertree");
 }
+
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+namespace experiment {
+
+// verify_fors (Algorithm 17, lines 3-19) with one call of H per level: the order of node[0] and auth[j] is
+// chosen before the call (lines 12 and 15), where verify_fors has a call for each order, and the work-items of
+// a warp, about half of them on each side, run one after the other. (Verify became up to 16 % faster with it
+// where H is SHA-512, 1 to 5 % for SHAKE, and no faster where H is SHA-256, on an RTX 2080 SUPER.)
+template <class P>
+void verify_fors_one_h(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Keys keys, std::size_t n) {
+    using Hs = Hashes<P>;
+    using Sp = Space<P>;
+    constexpr unsigned N = P::n;
+    const Workspace w = ws;
+    for_each_item(q, n * P::k, [=](std::size_t item) OPQC_KERNEL_INLINE {
+        const auto i = static_cast<unsigned>(item % P::k);
+        const std::size_t op = item / P::k;
+        const std::uint8_t* digest = workspace(w.digest) + op * Sp::digest;
+        const Position pos = position_of(digest);
+        const std::uint32_t index = reinterpret_cast<const std::uint32_t*>(digest + DIGEST_INDICES)[i];
+        const std::uint8_t* sk = buffer(sig) + op * Sizes<P>::sig + Layout<P>::sig_fors + i * (P::a + 1) * N;   // 3
+        const std::uint8_t* auth = sk + N;                               // 7: SIG_FORS.getAUTH(i)
+        const Seed seed = seed_of(w, keys, op);
+        Adrs adrs;                                                       // Algorithm 20, lines 14-16
+        adrs.set_tree_address(pos.tree);
+        adrs.set_type_and_clear(FORS_TREE);
+        adrs.set_key_pair_address(pos.leaf);
+        adrs.set_tree_height(0);                                         // 4
+        adrs.set_tree_index((i << P::a) + index);                        // 5
+        Node<N> node = Hs::F(seed, adrs, load_node<N>(sk));              // 6
+        for (unsigned j = 0; j < P::a; j++) {                            // 8
+            adrs.set_tree_height(j + 1);                                 // 9
+            const Node<N> a = load_node<N>(auth + j * N);
+            const bool even = ((index >> j) & 1) == 0;                   // 10 (public)
+            adrs.set_tree_index(even ? adrs.get_tree_index() / 2 : (adrs.get_tree_index() - 1) / 2);   // 11, 14
+            Node<N> left, right;                                         // 12: node[0] || auth[j]; 15: auth[j] || node[0]
+#pragma unroll
+            for (unsigned x = 0; x < N / 8; x++) {
+                left.v[x] = even ? node.v[x] : a.v[x];
+                right.v[x] = even ? a.v[x] : node.v[x];
+            }
+            node = Hs::H(seed, adrs, left, right);
+        }
+        store_node<N>(workspace(w.roots) + op * Sp::roots + Sp::fors_root(i), node);   // 19
+    });
+}
+
+// verify with verify_fors_one_h and verify_ht_team in place of verify_fors and verify_ht: `team` work-items per
+// signature in work-groups of at most group_most, digits_stride bytes of DIGITS per signature
+template <class P>
+void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Keys keys, MessageForm form,
+            std::int32_t* status, std::size_t n, unsigned team, unsigned group_most, std::size_t digits_stride) {
+    if constexpr (P::family == HashFamily::sha2) seed_states<P>(q, ws, keys, keys.stride ? n : 1);
+    message_digest<P>(q, ws, sig, nullptr, keys, form, nullptr, n);      // lines 5-16
+    verify_fors_one_h<P>(q, ws, sig, keys, n);                           // 17: fors_pkFromSig, lines 1-19
+    verify_ht_team<P>(q, ws, sig, keys, status, n, team, group_most, digits_stride);   // 17 (lines 21-24), 18
+}
+
+// The variant a new context starts with: the value of OPENPQC_SLHDSA_SYCL_EXPERIMENT in the environment (0 to
+// ALL), so that a program that never calls opqc_sycl_slhdsa_set_experiment runs on a variant, the test suite
+// above all; 0 without it. The process says once on stderr which variant its contexts start with, or that the
+// value is ignored, so that the log of a run shows which tests ran on it.
+inline unsigned initial_variant() {
+    const char* s = std::getenv("OPENPQC_SLHDSA_SYCL_EXPERIMENT");
+    if (!s || s[0] == '\0') return 0;
+    const bool valid = s[0] >= '0' && s[0] <= '0' + static_cast<int>(ALL) && s[1] == '\0';
+    const unsigned variant = valid ? static_cast<unsigned>(s[0] - '0') : 0;
+    static std::atomic_flag said = ATOMIC_FLAG_INIT;
+    if (!said.test_and_set()) {
+        if (valid) std::fprintf(stderr, "openpqc_slhdsa_sycl: contexts start with Verify's variant %u\n", variant);
+        else std::fprintf(stderr, "openpqc_slhdsa_sycl: OPENPQC_SLHDSA_SYCL_EXPERIMENT is not 0 to %u: ignored\n", ALL);
+    }
+    return variant;
+}
+
+} // namespace experiment
+#endif // OPENPQC_SLHDSA_SYCL_EXPERIMENTS
 
 // The pair-wise consistency test of KeyGen (KEYGEN_PCT; FIPS 140-3 asks it of validated modules, as the CPU
 // library does in FIPS 140-3 mode, scheme/slh_dsa.hpp): each of the n key pairs at pk and sk signs
@@ -1482,6 +1778,13 @@ struct opqc_sycl_slhdsa : openpqc::gpu::Context<gpu::SECTIONS> {
     int param_set;
     Workspace ws{};
     std::size_t local_mem_bytes = 0;   // info::device::local_mem_size
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+    unsigned experiment = 0;        // Verify's variant (opqc_sycl_slhdsa_set_experiment); 0: the library's launches
+    unsigned verify_team = 0;       // VERIFY_TEAM: the work-items per signature; 0: from the launch's size
+    unsigned verify_group = 0;      // the largest work-group of verify_ht_team: the device's, at most VERIFY_GROUP
+    unsigned device_group = 0;      // (what the device allows, at most VERIFY_GROUP)
+    std::size_t verify_items = 0;   // the work-items that fill the device (experiment::team_for)
+#endif
 
     opqc_sycl_slhdsa(const sycl::device& dev, int set, std::size_t batch, const sycl::context* app)
         : openpqc::gpu::Context<gpu::SECTIONS>(dev, batch, app), param_set(set) {}
@@ -1722,6 +2025,16 @@ int create_context(opqc_sycl_slhdsa** out, int param_set, std::size_t max_batch,
                             at(gpu::DIGITS),  at(gpu::ENDS),  at(gpu::SCRATCH), at(gpu::NODES),
                             reinterpret_cast<std::uint64_t*>(at(gpu::OFFSETS)), at(gpu::PCT_SIG),
                             reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)), head};
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+        // before the self-test, which then verifies on the variant; the device is taken as full with 1024
+        // work-items per compute unit (an NVIDIA GPU's streaming multiprocessors: 32 warps on each)
+        ctx->experiment = gpu::experiment::initial_variant();
+        ctx->verify_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
+        const std::size_t group = std::min<std::size_t>(dev.get_info<sycl::info::device::max_work_group_size>(),
+                                                        dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
+        ctx->device_group = static_cast<unsigned>(std::clamp<std::size_t>(group, 1, gpu::experiment::VERIFY_GROUP));
+        ctx->verify_group = ctx->device_group;
+#endif
 #if OPQC_SLHDSA_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
         if (rc != 0) return rc;
@@ -1828,14 +2141,13 @@ int put_context(opqc_sycl_slhdsa* ctx, const CallMessages& m, const MessageInfo&
 }
 
 // The messages of the chunk off .. off + count - 1 in the kernels' form; for the pre-hash versions, the
-// offsets i PH bytes of the chunk are written into the workspace first
+// offsets i PH bytes of the chunk are written into the workspace first, at offs (count + 1 of them)
 gpu::MessageForm chunk_messages(opqc_sycl_slhdsa* ctx, const CallMessages& m, const MessageInfo& info,
-                                std::size_t off, std::size_t count) {
+                                std::size_t off, std::size_t count, std::uint64_t* offs) {
     switch (m.form) {
         case Form::pure: return {openpqc::gpu::chunk(messages_of(m), off), 0, 0, false};
         case Form::internal: return {openpqc::gpu::chunk(messages_of(m), off), 0, 0, true};
         default: {
-            std::uint64_t* offs = ctx->ws.offsets;
             const std::uint64_t len = info.phlen;
             gpu::for_each_item(ctx->queue, count + 1, [=](std::size_t i) OPQC_KERNEL_INLINE { offs[i] = i * len; });
             return {{m.msg + off * info.phlen, offs, m.ctxlen}, 1, 11, false};
@@ -1855,8 +2167,9 @@ int sign_checked(opqc_sycl_slhdsa* ctx, std::uint8_t* sig, const CallMessages& m
         using P = decltype(p);
         using S = Sizes<P>;
         const gpu::Keys keys = gpu::secret_keys<P>(one_key ? sk : sk + off * S::sk, one_key);
-        gpu::sign<P>(ctx->queue, ctx->ws, sig + off * S::sig, keys, chunk_messages(ctx, m, info, off, count),
-                     addrnd ? addrnd + off * P::n : nullptr, count);
+        gpu::sign<P>(ctx->queue, ctx->ws, sig + off * S::sig, keys,
+                     chunk_messages(ctx, m, info, off, count, ctx->ws.offsets), addrnd ? addrnd + off * P::n : nullptr,
+                     count);
     });
 }
 int sign_any(opqc_sycl_slhdsa* ctx, std::uint8_t* sig, const CallMessages& m, const std::uint8_t* addrnd,
@@ -1867,6 +2180,110 @@ int sign_any(opqc_sycl_slhdsa* ctx, std::uint8_t* sig, const CallMessages& m, co
     const int rc = usable(ctx, {sig, sk, addrnd, m.msg, m.offsets});
     return rc != 0 ? rc : sign_checked(ctx, sig, m, info, addrnd, sk, one_key, n);
 }
+
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+// Verify's variants (gpu::experiment), the host side.
+
+// Where the launches of a verification call keep their sections, and how many signatures one holds. Without
+// VERIFY_LAUNCH: the context's sections and max_batch. With it (own): Verify's sections alone -- SEEDS, DIGEST,
+// ROOTS, DIGITS, ENDS and the offsets of the pre-hashes, each WORKSPACE_ALIGN-aligned -- laid over the workspace
+// from its start, for as many signatures as fit before the context string: every section is zero between calls
+// (the calls take turns and zeroize what they used), and Verify zeroizes what it used here in the same way
+// (wipe_verify). `digits`: the bytes of DIGITS per signature, one layer's and its order with VERIFY_TEAM.
+struct VerifyRoom {
+    Workspace ws{};
+    std::size_t batch = 0, digits = 0;
+    bool own = false;
+    std::array<std::uint8_t*, 6> at{};    // own: the sections' starts,
+    std::array<std::size_t, 6> bytes{};   // and their bytes per signature (the last: the offsets, and one more)
+};
+template <class P>
+VerifyRoom verify_room(const opqc_sycl_slhdsa* ctx) {
+    namespace ex = gpu::experiment;
+    using Sp = gpu::Space<P>;
+    constexpr std::size_t align = openpqc::gpu::WORKSPACE_ALIGN, word = sizeof(std::uint64_t);
+    VerifyRoom r;
+    r.ws = ctx->ws;
+    r.batch = ctx->max_batch;
+    r.digits = (ctx->experiment & ex::VERIFY_TEAM) != 0 ? ex::verify_digits<P> : Sp::digits;
+    if ((ctx->experiment & ex::VERIFY_LAUNCH) == 0) return r;
+    r.bytes = {Sp::seeds, Sp::digest, Sp::roots, r.digits, Sp::ends, word};
+    std::size_t per_signature = 0;
+    for (const std::size_t b : r.bytes) per_signature += b;
+    const auto room = static_cast<std::size_t>(ctx->ws.ctx - ctx->mem);
+    const std::size_t slack = r.bytes.size() * align + word;   // the sections' alignment; one more offset
+    // a launch stays below 2^31 work-items: k per signature in verify_fors, at most MAX_TEAM in verify_ht_team,
+    // whose last work-group may be padded
+    const std::size_t limit = (static_cast<std::size_t>(INT_MAX) - 256) / std::max<std::size_t>(P::k, ex::MAX_TEAM);
+    const std::size_t fits = std::min(room > slack ? (room - slack) / per_signature : 0, limit);
+    if (fits <= ctx->max_batch) return r;   // no gain: the context's sections
+    r.batch = fits;
+    r.own = true;
+    std::uint8_t* p = ctx->mem;
+    for (std::size_t i = 0; i < r.at.size(); i++) {
+        r.at[i] = p;
+        p += gpu::round_up(r.bytes[i] * fits + (i + 1 == r.at.size() ? word : 0), align);
+    }
+    r.ws.seeds = r.at[0], r.ws.digest = r.at[1], r.ws.roots = r.at[2], r.ws.digits = r.at[3], r.ws.ends = r.at[4];
+    r.ws.offsets = reinterpret_cast<std::uint64_t*>(r.at[5]);
+    return r;
+}
+
+// Queues the zeroization of what a launch of `count` signatures used in `room`
+template <class P>
+void wipe_verify(opqc_sycl_slhdsa* ctx, const VerifyRoom& room, std::size_t count) {
+    if (!room.own) {
+        wipe<P>(ctx, gpu::Kind::verify, count);
+        return;
+    }
+    for (std::size_t i = 0; i < room.at.size(); i++) {
+        const std::size_t bytes = room.bytes[i] * count + (i + 1 == room.at.size() ? sizeof(std::uint64_t) : 0);
+        if (bytes > 0) ctx->queue.memset(room.at[i], 0, bytes);
+    }
+}
+
+// The work-items per signature of a launch of `count` signatures on the context's variant: with VERIFY_TEAM,
+// verify_team if it is set, else from the size of the launch (team_for); at most len, a chain each, and at most
+// the largest work-group (verify_group). Without, 0: the library's verify_fors and verify_ht
+template <class P>
+unsigned team_of(const opqc_sycl_slhdsa* ctx, std::size_t count) {
+    namespace ex = gpu::experiment;
+    if ((ctx->experiment & ex::VERIFY_TEAM) == 0) return 0;
+    const unsigned team = ctx->verify_team != 0 ? ctx->verify_team
+                                                : ex::team_for(count, ctx->verify_items, Sizes<P>::len);
+    return std::min({team, Sizes<P>::len, ctx->verify_group});
+}
+
+// The launches of a verification call on the context's variant (verify_any): chunked's loop (Core's: a failed
+// context runs nothing, an exception fails it, a check at the end) with the variant's launch size, sections and
+// kernels, each launch followed by the zeroization of what it used
+int verify_variant(opqc_sycl_slhdsa* ctx, const std::uint8_t* sig, const CallMessages& m, const MessageInfo& info,
+                   const std::uint8_t* pk, bool one_key, std::int32_t* status, std::size_t n) {
+    const Lock lock(ctx->mutex);
+    if (ctx->check() != 0) return -2;
+    with_set(ctx->param_set, [&](auto p) {
+        using P = decltype(p);
+        using S = Sizes<P>;
+        const VerifyRoom room = verify_room<P>(ctx);
+        ctx->guard([&] {
+            for (std::size_t off = 0; off < n; off += room.batch) {
+                const std::size_t count = std::min(n - off, room.batch);
+                const gpu::Keys keys = gpu::public_keys<P>(one_key ? pk : pk + off * S::pk, one_key);
+                const gpu::MessageForm form = chunk_messages(ctx, m, info, off, count, room.ws.offsets);
+                const unsigned team = team_of<P>(ctx, count);
+                if (team == 0)
+                    gpu::verify<P>(ctx->queue, room.ws, sig + off * S::sig, keys, form, status + off, count);
+                else
+                    gpu::experiment::verify<P>(ctx->queue, room.ws, sig + off * S::sig, keys, form, status + off,
+                                               count, team, ctx->verify_group, room.digits);
+                wipe_verify<P>(ctx, room, count);
+            }
+            return 0;
+        });
+    });
+    return ctx->check();
+}
+#endif // OPENPQC_SLHDSA_SYCL_EXPERIMENTS
 
 // Fail closed (openpqc_slhdsa_sycl.h, Status): queues the fill of the n results of a verification call with
 // OPENPQC_ERR_INVALID_SIGNATURE (Core's fill_status), also on a context that has failed, as far as the
@@ -1908,13 +2325,18 @@ int verify_any(opqc_sycl_slhdsa* ctx, const std::uint8_t* sig, const CallMessage
                      : -1;
     if (rc == 0) rc = fail_closed(ctx, status, n, false);
     if (rc == 0) rc = put_context(ctx, m, info);
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+    if (rc == 0 && ctx->experiment != 0) {
+        rc = verify_variant(ctx, sig, m, info, pk, one_key, status, n);
+    } else
+#endif
     if (rc == 0) {
         rc = chunked(ctx, gpu::Kind::verify, n, [&](auto p, std::size_t off, std::size_t count) {
             using P = decltype(p);
             using S = Sizes<P>;
             const gpu::Keys keys = gpu::public_keys<P>(one_key ? pk : pk + off * S::pk, one_key);
-            gpu::verify<P>(ctx->queue, ctx->ws, sig + off * S::sig, keys, chunk_messages(ctx, m, info, off, count),
-                           status + off, count);
+            gpu::verify<P>(ctx->queue, ctx->ws, sig + off * S::sig, keys,
+                           chunk_messages(ctx, m, info, off, count, ctx->ws.offsets), status + off, count);
         });
     }
     if (rc != 0) fail_closed(ctx, usm(ctx, status) ? status : nullptr, n, true);   // behind the kernels that did run
@@ -2212,6 +2634,39 @@ extern "C" int opqc_sycl_slhdsa_memcpy(opqc_sycl_slhdsa* ctx, void* dst, const v
 extern "C" int opqc_sycl_slhdsa_memcpy_async(opqc_sycl_slhdsa* ctx, void* dst, const void* src, std::size_t bytes) {
     return openpqc::gpu::copy(ctx, dst, src, bytes, false);
 }
+
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+// Verify's variant of the context's later calls, its work-items per signature and its largest work-group
+// (openpqc_slhdsa_sycl.h)
+extern "C" int opqc_sycl_slhdsa_set_experiment(opqc_sycl_slhdsa* ctx, unsigned variant, unsigned verify_team,
+                                               unsigned verify_group) {
+    if (!ctx || variant > gpu::experiment::ALL || verify_team > gpu::experiment::MAX_TEAM) return -1;
+    const Lock lock(ctx->mutex);
+    if (verify_group > ctx->device_group) return -1;
+    ctx->experiment = variant;
+    ctx->verify_team = verify_team;
+    ctx->verify_group = verify_group != 0 ? verify_group : ctx->device_group;
+    return 0;
+}
+
+// The signatures that one launch of Verify holds on the context's variant
+extern "C" std::size_t opqc_sycl_slhdsa_verify_batch(opqc_sycl_slhdsa* ctx) {
+    if (!ctx) return 0;
+    const Lock lock(ctx->mutex);
+    std::size_t batch = ctx->max_batch;
+    with_set(ctx->param_set, [&](auto p) { batch = verify_room<decltype(p)>(ctx).batch; });
+    return batch;
+}
+
+// The work-items per signature of a launch of `count` signatures on the context's variant; 0: the library's
+extern "C" unsigned opqc_sycl_slhdsa_verify_team(opqc_sycl_slhdsa* ctx, std::size_t count) {
+    if (!ctx) return 0;
+    const Lock lock(ctx->mutex);
+    unsigned team = 0;
+    with_set(ctx->param_set, [&](auto p) { team = team_of<decltype(p)>(ctx, count); });
+    return team;
+}
+#endif
 
 // ---------------------------------------------------------------------- the GPU API (openpqc/sycl.h)
 

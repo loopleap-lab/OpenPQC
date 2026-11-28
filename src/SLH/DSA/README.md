@@ -1016,13 +1016,13 @@ in series, reaches 0–2 % of its roof at batches up to 64 and 51–57 % at 4096
 stages are below the roof for structural reasons (small FORS trees, WOTS+ signatures that wait for their longest
 chain).
 
-**E1–E6: planned, not run.** The optimisation experiments were deferred; none of these variants exists in the code. E0
-is built so that each would be a compile-time variant of one stage or of the sequence of stages (the stages take a
+**E1–E6: planned; only E5 has a first form (after the table).** The optimisation experiments were deferred; none of
+the other variants exists in the code. E0 is built so that each would be a compile-time variant of one stage or of the sequence of stages (the stages take a
 range of layers, every hash call is in `Hashes<P>`, the team size of the tree stages is the macro
 `OPENPQC_SLHDSA_SYCL_TREE_TEAM`, the one-key calls pass the key with stride 0, and every operation takes a probe for
 the stage profiler). The gains below are **estimates**, from E0's stage profile (DPC++ RTX, Sign at f batch 512 and s
-batch 64), the hash-call counts and estimates from the GPU literature, in the order E0 recommends; none of them has
-been measured:
+batch 64), the hash-call counts and estimates from the GPU literature, in the order E0 recommends; apart from E5's
+first form, none of them has been measured:
 
 | Experiment | What would change | Expected effect (estimate) |
 |---|---|---|
@@ -1040,10 +1040,23 @@ lanes folded and only n/8 output lanes in the last round. With its FORS trees at
 Sign for SHA2-192f, 2.4 % for SHAKE-192f, 3.5 % for SHA2-256f and 0.9 % for SHAKE-256f. E6 with a Verify at its
 roof: 5.1–5.7 %, 2.6 % and 0.1 %.
 
+**E5, a first form (experiment builds only).** A build with `OPENPQC_PERF_EXPERIMENTS` holds two variants of Verify,
+which a context runs after `opqc_sycl_slhdsa_set_experiment` (`sycl/openpqc_slhdsa_sycl.h`): a launch that holds as
+many signatures as the workspace has room for in Verify's own sections, and a team of work-items per signature
+(one per chain, or 16, 8 or 4, from the launch's size), each with its chains of a layer in one loop. Both give the
+CPU library's verdicts for all twelve sets (`slhdsa_sycl_variant1`–`3`, `slhdsa_sycl_variants`). Run on one other
+machine only: an RTX 2080 SUPER under DPC++ (all twelve sets) and, for sets 1 and 12, under AdaptiveCpp on that
+card and on its OpenMP host device. With DPC++, for SHA2-128f and SHA2-128s, kernels only, in contexts of the
+GPU API's default `max_batch`: one signature in 1.40 ms and 0.54 ms (the library: 10.1 ms and 3.04 ms), 232 k and
+655 k per second at 512 signatures (13.4 k and 5.3 k), and 529 k per second at 12,000 SHA2-128f and 1.57 M at
+32,768 SHA2-128s signatures. The team sizes are fitted to that card. The copies are not overlapped by the
+library, KeyGen's pair-wise consistency test keeps the library's Verify, and no fault-injection test runs on the
+variants.
+
 ## Limits
 
-- **The optimisation experiments E1–E6 have not been run** ([Experiments](#experiments)); the GPU code is the E0
-  baseline.
+- **The optimisation experiments E1–E4 and E6 have not been run**, and E5 only as the variants of Verify in
+  experiment builds ([Experiments](#experiments)); the library's GPU code is the E0 baseline.
 - **The GPU figures are those of an earlier version of the backend** and have not been measured again
   ([Performance](#performance)).
 - **GPU verification at small batches** is slower than one CPU core (one work-item per signature, the d layers in
