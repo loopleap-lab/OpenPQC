@@ -325,16 +325,21 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_memcpy_async(opqc_sycl_slhdsa *
 /* Experiments (a build with OPENPQC_PERF_EXPERIMENTS): how the context's later verification calls run, the sum
  * of 1 (a launch holds as many signatures as the workspace has room for in Verify's own sections, not
  * max_batch) and 2 (every signature gets a team of work-items, which share out the WOTS+ chains of a layer and
- * each walk theirs in one loop); 0: the library's launches. verify_team: with 2, the work-items per signature
- * (1 to 128; at most a chain each), or 0 for a size chosen from the launch's. verify_group: with 2, the
- * largest work-group to use, at most what the device allows and 256, or 0 for that limit; a smaller one is for
- * the tests, which a device with a low limit would otherwise be the first to try. A new context starts with
- * the value of OPENPQC_SLHDSA_SYCL_EXPERIMENT in the environment (0 to 3; the process says so once on stderr)
- * and 0 for the other two; create's self-test then verifies on that variant, and KeyGen's pair-wise
+ * each walk theirs in one loop); 0: the library's launches, with which a context starts. KeyGen's pair-wise
  * consistency test keeps the library's launches. Every variant gives the same verdicts. Returns 0, or -1 for
- * NULL or other values. */
-OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_set_experiment(opqc_sycl_slhdsa *ctx, unsigned variant,
-                                                                unsigned verify_team, unsigned verify_group);
+ * NULL or another variant. */
+OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_set_experiment(opqc_sycl_slhdsa *ctx, unsigned variant);
+/* Testing interfaces of the experiments. set_initial_experiment: the variant (0 to 3) that the contexts which
+ * the process creates from now on start with, in place of 0, so that a test program runs all its contexts on
+ * a variant; create's self-test then verifies on it. The contexts that exist keep theirs. Returns 0, or -1 for
+ * another value. set_verify_team, for the context's later calls on 2: verify_team, the work-items per
+ * signature (1 to 128; at most a chain each), or 0, with which a context starts, for a size chosen from the
+ * launch's; verify_group, the largest work-group to use, at most what the device allows and 256, or 0, with
+ * which a context starts, for that limit: a smaller one is for the tests, which a device with a low limit
+ * would otherwise be the first to try. Returns 0, or -1 for NULL or values out of range. */
+OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_testing_set_initial_experiment(unsigned variant);
+OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_testing_set_verify_team(opqc_sycl_slhdsa *ctx, unsigned verify_team,
+                                                                         unsigned verify_group);
 /* The signatures that one launch of a verification call holds on the context's variant (max_batch without 1);
  * 0 for NULL */
 OPENPQC_API size_t opqc_sycl_slhdsa_verify_batch(opqc_sycl_slhdsa *ctx);

@@ -49,7 +49,6 @@
 #include <vector>
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
 #include <atomic>
-#include <cstdio>
 #endif
 
 #include "Core/opqc_platform.h"
@@ -753,8 +752,8 @@ void decaps(sycl::queue& q, const Workspace& ws, std::uint8_t* ss, const std::ui
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
 // ------------------------------------------------------------------ launch variants (experiments)
 
-// Other launches for the same bytes, chosen per context with opqc_sycl_mlkem_set_experiment, or for every new
-// context with OPENPQC_MLKEM_SYCL_EXPERIMENT in the environment, in a build with OPENPQC_PERF_EXPERIMENTS. PRF_ONCE: the 2k + 1 PRF outputs of Encaps and Decaps in one launch for two.
+// Other launches for the same bytes, chosen per context with opqc_sycl_mlkem_set_experiment, in a build with
+// OPENPQC_PERF_EXPERIMENTS. PRF_ONCE: the 2k + 1 PRF outputs of Encaps and Decaps in one launch for two.
 // SIDE_BY_SIDE: stages that do not depend on each other share a launch, each kind of work in work-groups of its
 // own, since a warp that held two kinds would run them one after the other:
 //   KeyGen   G | SampleNTT with PRF | arithmetic | H(ek)                          4 launches for 5
@@ -1124,22 +1123,10 @@ void keygen_pct(sycl::queue& q, const Workspace& ws, const std::uint8_t* ek, con
     });
 }
 
-// The variant a new context starts with: the value of OPENPQC_MLKEM_SYCL_EXPERIMENT in the environment (0 to 3),
-// so that a program that never calls opqc_sycl_mlkem_set_experiment runs on a variant, the test suite above all;
-// 0 without it. The process says once on stderr which variant its contexts start with, or that the value is
-// ignored, so that the log of a run shows which tests ran on it.
-inline unsigned initial_variant() {
-    const char* s = std::getenv("OPENPQC_MLKEM_SYCL_EXPERIMENT");
-    if (!s || s[0] == '\0') return 0;
-    const bool valid = s[0] >= '0' && s[0] <= '0' + static_cast<int>(PRF_ONCE | SIDE_BY_SIDE) && s[1] == '\0';
-    const unsigned variant = valid ? static_cast<unsigned>(s[0] - '0') : 0;
-    static std::atomic_flag said = ATOMIC_FLAG_INIT;
-    if (!said.test_and_set()) {
-        if (valid) std::fprintf(stderr, "openpqc_mlkem_sycl: contexts start with launch variant %u\n", variant);
-        else std::fprintf(stderr, "openpqc_mlkem_sycl: OPENPQC_MLKEM_SYCL_EXPERIMENT is not 0 to 3: ignored\n");
-    }
-    return variant;
-}
+// The variant that the contexts created from now on start with: the library's launches, unless a test program
+// has given another to opqc_sycl_mlkem_testing_set_initial_experiment, so that all its contexts run on a variant,
+// the self-test of create included.
+std::atomic<unsigned> initial_experiment{0};
 
 } // namespace experiment
 #endif // OPENPQC_MLKEM_SYCL_EXPERIMENTS
@@ -1628,7 +1615,7 @@ int create_context(opqc_sycl_mlkem** out, int level, std::size_t max_batch, int 
                             reinterpret_cast<std::uint32_t*>(extra) + 1};
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
         ctx->on_gpu = dev.is_gpu();
-        set_variant(ctx.get(), gpu::experiment::initial_variant());   // before the self-test, which then runs on it
+        set_variant(ctx.get(), gpu::experiment::initial_experiment.load());   // before the self-test
 #endif
 #if OPQC_MLKEM_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
@@ -1706,6 +1693,13 @@ extern "C" int opqc_sycl_mlkem_set_experiment(opqc_sycl_mlkem* ctx, unsigned var
     if (!ctx || variant > (gpu::experiment::PRF_ONCE | gpu::experiment::SIDE_BY_SIDE)) return -1;
     const Lock lock(ctx->mutex);
     set_variant(ctx, variant);
+    return 0;
+}
+
+// Testing interface: the launch variant that the contexts created from now on start with (openpqc_mlkem_sycl.h)
+extern "C" int opqc_sycl_mlkem_testing_set_initial_experiment(unsigned variant) {
+    if (variant > (gpu::experiment::PRF_ONCE | gpu::experiment::SIDE_BY_SIDE)) return -1;
+    gpu::experiment::initial_experiment.store(variant);
     return 0;
 }
 #endif

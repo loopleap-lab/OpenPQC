@@ -129,7 +129,8 @@ struct Lane {
     }
     void sync() const { check(opqc_sycl_slhdsa_sync(ctx), "sync"); }
     void variant(unsigned v, unsigned team, unsigned group = 0) const {
-        check(opqc_sycl_slhdsa_set_experiment(ctx, v, team, group), "variant");
+        check(opqc_sycl_slhdsa_set_experiment(ctx, v), "variant");
+        check(opqc_sycl_slhdsa_testing_set_verify_team(ctx, team, group), "team and work-group");
     }
     // the verdicts of the last call, read back
     std::vector<std::int32_t> verdicts(std::size_t n) const {
@@ -149,7 +150,7 @@ Signed sign_on_device(const Set& s, std::size_t count, std::size_t max_batch, in
                       int ph, std::uint64_t seed) {
     opqc_sycl_slhdsa* ctx = nullptr;
     check(opqc_sycl_slhdsa_create(&ctx, s.id, max_batch, device), "the signing context");
-    check(opqc_sycl_slhdsa_set_experiment(ctx, 0, 0, 0), "variant");
+    check(opqc_sycl_slhdsa_set_experiment(ctx, 0), "variant");
     const auto dev = [&](std::size_t bytes) {
         auto* p = static_cast<std::uint8_t*>(opqc_sycl_slhdsa_malloc(ctx, bytes));
         if (!p) check(-1, "device memory");
@@ -282,7 +283,7 @@ void expect(const Lane& l, const std::vector<std::int32_t>& expected, std::size_
 //   - under one key for all (verify_one_key), where all but a few verdicts are "invalid";
 //   - as pre-hash signatures (prehash_verify), against "valid" where nothing was changed and "invalid" elsewhere.
 // Signing in a context gives the same bytes before and after its verifications, and the arguments that
-// opqc_sycl_slhdsa_set_experiment must refuse are refused.
+// opqc_sycl_slhdsa_set_experiment and the testing interfaces must refuse are refused.
 void check_set(const Set& s, int device) {
     const Bytes ctxstr = {'e', 'x', 'p'};
     // (not a multiple of 3: a case under the first key is then also among those left as signed)
@@ -347,8 +348,11 @@ void check_set(const Set& s, int device) {
         const auto cases_for = [&](unsigned variant) {
             return max_batch == 1 && (variant & 1) == 0 ? std::min<std::size_t>(total, 64) : total;
         };
-        if (opqc_sycl_slhdsa_set_experiment(l.ctx, 4, 0, 0) != -1 || opqc_sycl_slhdsa_set_experiment(l.ctx, 2, 129, 0) != -1 ||
-            opqc_sycl_slhdsa_set_experiment(l.ctx, 2, 0, 257) != -1 || opqc_sycl_slhdsa_set_experiment(nullptr, 0, 0, 0) != -1)
+        if (opqc_sycl_slhdsa_set_experiment(l.ctx, 4) != -1 || opqc_sycl_slhdsa_set_experiment(nullptr, 0) != -1 ||
+            opqc_sycl_slhdsa_testing_set_verify_team(l.ctx, 129, 0) != -1 ||
+            opqc_sycl_slhdsa_testing_set_verify_team(l.ctx, 0, 257) != -1 ||
+            opqc_sycl_slhdsa_testing_set_verify_team(nullptr, 0, 0) != -1 ||
+            opqc_sycl_slhdsa_testing_set_initial_experiment(4) != -1)
             check(-1, "a variant, team or work-group out of range is refused");
         struct Shape {
             unsigned team, group;   // 0: the backend's choice; the device's limit
@@ -356,7 +360,7 @@ void check_set(const Set& s, int device) {
         std::vector<Shape> shapes;
         for (const unsigned team : teams) shapes.push_back({team, 0});
         for (const unsigned group : {37u, 128u}) {
-            if (opqc_sycl_slhdsa_set_experiment(l.ctx, 2, 0, group) != 0) continue;   // more than the device allows
+            if (opqc_sycl_slhdsa_testing_set_verify_team(l.ctx, 0, group) != 0) continue;   // more than the device allows
             for (const unsigned team : {0u, 3u, 16u, 128u}) shapes.push_back({team, group});
         }
         for (unsigned variant = 0; variant <= 3; variant++) {

@@ -77,18 +77,29 @@ if(OPENPQC_HAVE_SYCL)
     endforeach()
 
     # A build with OPENPQC_PERF_EXPERIMENTS: ML-KEM's test of the backend once more on each launch variant, and the
-    # GPU API's test on the variant with every change (3). A new context starts with the variant of
-    # OPENPQC_MLKEM_SYCL_EXPERIMENT, and the process says so on stderr: the log shows that a test ran on it.
+    # GPU API's test on the variant with every change (3). The test program reads its variant from
+    # OPENPQC_MLKEM_SYCL_EXPERIMENT and gives it to the backend's testing interface before its first context
+    # (test_experiment.hpp; the library reads nothing of the environment), and says so on stderr: the log shows that
+    # a test ran on it. The GPU API's test is built once more for it, on the testing library, which exports the
+    # backends' testing interfaces (test_gpu_api_experiments); gpu_api stays on the library that applications link.
     # mlkem_sycl_variants: every variant against the library's launches byte for byte, for calls of 1 to 1000
     # operations with refused keys and a changed ciphertext among them (bench/gpu/exp_mlkem_launch_sycl.cpp, "check").
     # The white-box tests above count the library's launches: no variant runs with injected faults.
     if(OPENPQC_PERF_EXPERIMENTS)
+        target_compile_definitions(test_mlkem_sycl PRIVATE OPENPQC_MLKEM_SYCL_EXPERIMENTS)
         foreach(variant IN ITEMS 1 2 3)
             add_test(NAME mlkem_sycl_variant${variant} COMMAND test_mlkem_sycl 1000)
             set_tests_properties(mlkem_sycl_variant${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800
                                  ENVIRONMENT OPENPQC_MLKEM_SYCL_EXPERIMENT=${variant})
         endforeach()
-        add_test(NAME gpu_api_variant3 COMMAND test_gpu_api)   # also on ML-DSA's and SLH-DSA's (below)
+        add_executable(test_gpu_api_experiments test_gpu_api.cpp)
+        target_link_libraries(test_gpu_api_experiments PRIVATE OpenPQC::sycl_testing OpenPQC::openpqc)
+        target_compile_features(test_gpu_api_experiments PRIVATE cxx_std_20)
+        target_compile_definitions(test_gpu_api_experiments PRIVATE
+                                   OPENPQC_GPU_API_TEST_EXPERIMENTS OPENPQC_MLKEM_SYCL_EXPERIMENTS
+                                   OPENPQC_MLDSA_SYCL_EXPERIMENTS OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+        openpqc_sycl_sources(test_gpu_api_experiments test_gpu_api.cpp)
+        add_test(NAME gpu_api_variant3 COMMAND test_gpu_api_experiments)   # also on ML-DSA's and SLH-DSA's
         set(_openpqc_variant3 OPENPQC_MLKEM_SYCL_EXPERIMENT=3 OPENPQC_MLDSA_SYCL_EXPERIMENT=3
                               OPENPQC_SLHDSA_SYCL_EXPERIMENT=3)
         set_tests_properties(gpu_api_variant3 PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 3600
@@ -133,8 +144,9 @@ if(OPENPQC_HAVE_SYCL)
     endforeach()
 
     # A build with OPENPQC_PERF_EXPERIMENTS: the same test once more on each variant (stages that share a launch;
-    # the hints and c in the same passes for every input; both), which a new context then starts with
-    # (OPENPQC_MLDSA_SYCL_EXPERIMENT; the process says so on stderr), create's self-test included.
+    # the hints and c in the same passes for every input; both), which the test program gives the backend before
+    # its first context (OPENPQC_MLDSA_SYCL_EXPERIMENT, as for ML-KEM above), so that create's self-test runs on it
+    # too, as far as its calls are large enough for the variant's kernels (those of variant 1).
     # mldsa_sycl_in_step: the two functions of variant 2 against the scheme's on the host, for millions of well-formed
     # and malformed hints and of c~ (no device). mldsa_sycl_variants: every variant against the library's kernels
     # byte for byte, for calls of 1 to 4096 operations with a refused key and changed signatures among them, the
@@ -142,6 +154,7 @@ if(OPENPQC_HAVE_SYCL)
     # the backend without the variants: none runs with injected faults, and KeyGen's pair-wise consistency test keeps
     # the library's kernels.
     if(OPENPQC_PERF_EXPERIMENTS)
+        target_compile_definitions(test_mldsa_sycl PRIVATE OPENPQC_MLDSA_SYCL_EXPERIMENTS)
         foreach(variant IN ITEMS 1 2 3)
             add_test(NAME mldsa_sycl_variant${variant} COMMAND test_mldsa_sycl 200)
             set_tests_properties(mldsa_sycl_variant${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800
@@ -170,13 +183,14 @@ if(OPENPQC_HAVE_SYCL)
     set_tests_properties(slhdsa_sycl PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;slow" TIMEOUT 7200)
 
     # A build with OPENPQC_PERF_EXPERIMENTS: the same test once more on each variant of Verify (its own launch
-    # size, a team of work-items per signature, both), which a new context then starts with
-    # (OPENPQC_SLHDSA_SYCL_EXPERIMENT; the process says so on stderr), create's self-test included.
+    # size, a team of work-items per signature, both), which the test program gives the backend before its first
+    # context (OPENPQC_SLHDSA_SYCL_EXPERIMENT, as for ML-KEM above), so that create's self-test verifies on it too.
     # slhdsa_sycl_variants: every variant, with every team size, against the CPU library's verdicts on signatures
     # changed in every chain value and path node, in calls of one and of several launches
     # (bench/gpu/exp_slhdsa_verify_sycl.cpp, "check"). The white-box tests below compile the backend without the
     # variants: none runs with injected faults, and KeyGen's pair-wise consistency test keeps the library's Verify.
     if(OPENPQC_PERF_EXPERIMENTS)
+        target_compile_definitions(test_slhdsa_sycl PRIVATE OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
         foreach(variant IN ITEMS 1 2 3)
             add_test(NAME slhdsa_sycl_variant${variant} COMMAND test_slhdsa_sycl)
             set_tests_properties(slhdsa_sycl_variant${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;slow"

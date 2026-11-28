@@ -254,15 +254,20 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_sign_stats(const opqc_sycl_mldsa
  *   2  Verify unpacks the hints (in launches of 4 signatures or more), and Verify and Sign's rounds sample c (of
  *      48 work-items or more), in the same passes for every input and in registers, so that the work-items of
  *      a warp stay in step
- * and 0 for the library's kernels. On GPU devices only: a context on another device keeps the library's kernels,
- * and the call still returns 0. ball_bytes: the bytes of H's output that SampleInBall may take in those passes
- * before it starts again with the scheme's function, at most 128; 0 for 128. Fewer make inputs take that way
- * that otherwise never do: for tests. A new context starts with the value of OPENPQC_MLDSA_SYCL_EXPERIMENT in
- * the environment (0 to 3; the process says so once on stderr), with 0 without it; create's self-test then runs
- * on that variant, and KeyGen's pair-wise consistency test keeps the library's kernels. Every variant gives the
- * same bytes. Returns 0, or -1 for NULL, another variant or more than 128 bytes. */
-OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa *ctx, unsigned variant,
-                                                               unsigned ball_bytes);
+ * and 0 for the library's kernels, with which a context starts. On GPU devices only: a context on another
+ * device keeps the library's kernels, and the call still returns 0. KeyGen's pair-wise consistency test keeps
+ * the library's kernels. Every variant gives the same bytes. Returns 0, or -1 for NULL or another variant. */
+OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa *ctx, unsigned variant);
+/* Testing interfaces of the experiments. set_initial_experiment: the variant (0 to 3) that the contexts which
+ * the process creates from now on start with, in place of 0, so that a test program runs all its contexts on
+ * a variant; create's self-test then runs on it as far as its calls are of a size that takes the variant's
+ * kernels (one KeyGen, one signature, two verifications: those of 1, not those of 2). The contexts that exist
+ * keep theirs. Returns 0, or -1 for another value. set_ball_bytes: the bytes of H's output that SampleInBall
+ * may take in the passes of 2 before it starts again with the scheme's function, at most 128, with which a
+ * context starts; 0 for 128. Fewer make inputs take that way that otherwise never do. Returns 0, or -1 for
+ * NULL or more than 128. */
+OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_testing_set_initial_experiment(unsigned variant);
+OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_testing_set_ball_bytes(opqc_sycl_mldsa *ctx, unsigned ball_bytes);
 #endif
 
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_keypair_derand(opqc_sycl_mldsa *ctx, uint8_t *pk, uint8_t *sk,

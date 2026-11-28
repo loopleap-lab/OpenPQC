@@ -246,12 +246,15 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mlkem_memcpy_async(opqc_sycl_mlkem *ct
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
 /* Experiments (a build with OPENPQC_PERF_EXPERIMENTS): the launches of the context's later calls, the sum of
  * 1 (the PRF outputs of Encaps and Decaps in one launch for two) and 2 (stages that do not depend on each
- * other in one launch); 0: the library's launches. 2 is taken on GPU devices only: on another device the
- * context keeps the library's launches for it (a CPU device was slower with it in large calls), and the
- * call still returns 0. A new context starts with the value of
- * OPENPQC_MLKEM_SYCL_EXPERIMENT in the environment (0 to 3; the process says so once on stderr), with 0
- * without it. Every variant gives the same bytes. Returns 0, or -1 for NULL or another value. */
+ * other in one launch); 0: the library's launches, with which a context starts. 2 is taken on GPU devices
+ * only: on another device the context keeps the library's launches for it (a CPU device was slower with it in
+ * large calls), and the call still returns 0. Every variant gives the same bytes. Returns 0, or -1 for NULL or
+ * another value. */
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mlkem_set_experiment(opqc_sycl_mlkem *ctx, unsigned variant);
+/* Testing interface: the variant (0 to 3) that the contexts which the process creates from now on start with,
+ * in place of 0, so that a test program runs all its contexts on a variant, the self-test of create included;
+ * the contexts that exist keep theirs. Returns 0, or -1 for another value. */
+OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mlkem_testing_set_initial_experiment(unsigned variant);
 #endif
 
 #ifdef __cplusplus

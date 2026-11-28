@@ -39,8 +39,6 @@
 #include <array>
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
 #include <atomic>
-#include <cstdio>
-#include <cstdlib>
 #endif
 #include <cstdint>
 #include <cstring>
@@ -1241,9 +1239,9 @@ void verify_arith(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig_b
 // ------------------------------------------------------------------ variants (experiments)
 
 // Other kernels for the same bytes, in a build with OPENPQC_PERF_EXPERIMENTS: a sum of the two below, chosen
-// per context with opqc_sycl_mldsa_set_experiment, or for every new context with OPENPQC_MLDSA_SYCL_EXPERIMENT
-// in the environment. TOGETHER: stages that need nothing of each other share a launch (together), each kind
-// of work in work-groups of its own, since a warp that held two kinds would run them one after the other:
+// per context with opqc_sycl_mldsa_set_experiment. TOGETHER: stages that need nothing of each other share a
+// launch (together), each kind of work in work-groups of its own, since a warp that held two kinds would run
+// them one after the other:
 //   KeyGen   H(xi) | ExpandA with ExpandS | arithmetic | tr                              4 launches for 5
 //   Verify   tr with ExpandA and with the hints and c | arithmetic with mu | c~'        3 for 5 (with the
 //            hints in step, or for fewer than 4 signatures)
@@ -1344,22 +1342,10 @@ void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Messag
     verify_final<P>(q, ws, sig, status, n);   // c~' and the result
 }
 
-// The variant a new context starts with: the value of OPENPQC_MLDSA_SYCL_EXPERIMENT in the environment (0 to
-// 3), so that a program that never calls opqc_sycl_mldsa_set_experiment runs on the variant, the test suite
-// above all; 0 without it. The process says once on stderr which variant its contexts start with, or that the
-// value is ignored, so that the log of a run shows which tests ran on it.
-inline unsigned initial_variant() {
-    const char* s = std::getenv("OPENPQC_MLDSA_SYCL_EXPERIMENT");
-    if (!s || s[0] == '\0') return 0;
-    const bool valid = s[0] >= '0' && s[0] <= '0' + static_cast<int>(ALL) && s[1] == '\0';
-    const unsigned variant = valid ? static_cast<unsigned>(s[0] - '0') : 0;
-    static std::atomic_flag said = ATOMIC_FLAG_INIT;
-    if (!said.test_and_set()) {
-        if (valid) std::fprintf(stderr, "openpqc_mldsa_sycl: contexts start with variant %u\n", variant);
-        else std::fprintf(stderr, "openpqc_mldsa_sycl: OPENPQC_MLDSA_SYCL_EXPERIMENT is not 0 to %u: ignored\n", ALL);
-    }
-    return variant;
-}
+// The variant that the contexts created from now on start with: the library's kernels, unless a test program
+// has given another to opqc_sycl_mldsa_testing_set_initial_experiment, so that all its contexts run on a variant,
+// the self-test of create included.
+std::atomic<unsigned> initial_experiment{0};
 
 } // namespace experiment
 #endif // OPENPQC_MLDSA_SYCL_EXPERIMENTS
@@ -1710,10 +1696,7 @@ inline gpu::Variant variant_of([[maybe_unused]] const opqc_sycl_mldsa* ctx) {
 // ML-KEM's did the opposite in large calls (ML/KEM/sycl/mlkem_sycl.cpp, set_variant). The in-step functions
 // keep the work-items of a warp together; a CPU device has no warps, and they do more work for every input:
 // AdaptiveCpp's OpenMP device gave the same bytes with them, up to 5 % later.
-void set_variant(opqc_sycl_mldsa* ctx, unsigned kinds, unsigned ball_bytes = 128) {
-    ctx->experiment.kinds = ctx->on_gpu ? kinds : 0;
-    ctx->experiment.ball_bytes = ball_bytes;
-}
+void set_variant(opqc_sycl_mldsa* ctx, unsigned kinds) { ctx->experiment.kinds = ctx->on_gpu ? kinds : 0; }
 #endif
 
 // Zeroizes the given secret sections of the first `ops` operations and `slots` slots; the
@@ -2141,7 +2124,7 @@ int create_context(opqc_sycl_mldsa** out, int level, std::size_t max_batch, int 
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
         ctx->on_gpu = dev.is_gpu();
         ctx->experiment.device_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
-        set_variant(ctx.get(), gpu::experiment::initial_variant());   // before the self-test, which then runs on it
+        set_variant(ctx.get(), gpu::experiment::initial_experiment.load());   // before the self-test
 #endif
 #if OPQC_MLDSA_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
@@ -2196,11 +2179,25 @@ extern "C" int opqc_sycl_mldsa_sign_stats(const opqc_sycl_mldsa* ctx, std::size_
 }
 
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-// The launch variant of the context's later calls (openpqc_mldsa_sycl.h)
-extern "C" int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa* ctx, unsigned variant, unsigned ball_bytes) {
-    if (!ctx || variant > gpu::experiment::ALL || ball_bytes > 128) return -1;
+// The variant of the context's later calls (openpqc_mldsa_sycl.h)
+extern "C" int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa* ctx, unsigned variant) {
+    if (!ctx || variant > gpu::experiment::ALL) return -1;
     const Lock lock(ctx->mutex);
-    set_variant(ctx, variant, ball_bytes == 0 ? 128 : ball_bytes);
+    set_variant(ctx, variant);
+    return 0;
+}
+
+// Testing interfaces (openpqc_mldsa_sycl.h): the variant that the contexts created from now on start with, and
+// the bytes of H's output that the in-step SampleInBall of the context's later calls may take
+extern "C" int opqc_sycl_mldsa_testing_set_initial_experiment(unsigned variant) {
+    if (variant > gpu::experiment::ALL) return -1;
+    gpu::experiment::initial_experiment.store(variant);
+    return 0;
+}
+extern "C" int opqc_sycl_mldsa_testing_set_ball_bytes(opqc_sycl_mldsa* ctx, unsigned ball_bytes) {
+    if (!ctx || ball_bytes > 128) return -1;
+    const Lock lock(ctx->mutex);
+    ctx->experiment.ball_bytes = ball_bytes == 0 ? 128 : ball_bytes;
     return 0;
 }
 #endif

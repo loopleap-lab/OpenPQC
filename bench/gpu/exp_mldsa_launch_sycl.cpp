@@ -109,7 +109,8 @@ struct Lane {
     }
     void sync() const { check(opqc_sycl_mldsa_sync(ctx), "sync"); }
     void variant(unsigned v, unsigned ball_bytes = 0) const {
-        check(opqc_sycl_mldsa_set_experiment(ctx, v, ball_bytes), "variant");
+        check(opqc_sycl_mldsa_set_experiment(ctx, v), "variant");
+        check(opqc_sycl_mldsa_testing_set_ball_bytes(ctx, ball_bytes), "SampleInBall's bytes");
     }
 };
 

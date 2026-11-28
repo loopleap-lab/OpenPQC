@@ -173,8 +173,11 @@ device) and `mldsa_sycl_variants` (every variant against the library's kernels, 
 signatures whose hints are changed in six ways). For SLH-DSA it adds
 `slhdsa_sycl_variant1` to `slhdsa_sycl_variant3` (`slhdsa_sycl` on the variants of Verify, chosen with
 `OPENPQC_SLHDSA_SYCL_EXPERIMENT`, which `gpu_api_variant3` sets too) and `slhdsa_sycl_variants` (every variant and
-team size against the CPU library's verdicts). The fault-injection tests compile the backends without the
-variants and do not run on them.
+team size against the CPU library's verdicts). The three variables are the tests' own: the test program reads its
+variable and gives the variant to the backend's testing interface before it creates a context
+(`gpu/test_experiment.hpp`), and a value that is no variant fails the test; the library reads none of them.
+`gpu_api_variant3` is `test_gpu_api` built once more on `openpqc_sycl_testing`, which exports those interfaces. The
+fault-injection tests compile the backends without the variants and do not run on them.
 
 ## CI presets
 
