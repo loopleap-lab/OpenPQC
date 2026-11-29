@@ -2343,7 +2343,11 @@ CallMessages internal_messages(const std::uint8_t* mprime, const std::uint64_t* 
 // The self-test of create (CREATE_SELF_TEST; self_test's inputs and answers above), on the context's device,
 // through the calls' own paths: KeyGen (without the pair-wise consistency test), the deterministic signature,
 // and, in one call, the verification of the signature and of its tampered copy. The hashes of pk, sk and the
-// signature must be the CPU library's answers, and the verdicts 0 and OPENPQC_ERR_INVALID_SIGNATURE. Its
+// signature must be the CPU library's answers, and the verdicts 0 and OPENPQC_ERR_INVALID_SIGNATURE. In a build
+// with Verify's variants (OPENPQC_PERF_EXPERIMENTS) that call runs on the library's launches, and a second one
+// like it on both variants at once, whose kernels are those of each alone, with verdicts of its own: a variant
+// chosen later (opqc_sycl_slhdsa_set_experiment) then launches nothing that has not passed, and the context keeps
+// the variant it had. Its
 // device memory holds the inputs and, everywhere else, a pattern (0xA5: no answer and no verdict), so that only
 // what the kernels write can pass (device memory is not cleared when it is allocated, and an earlier
 // self-test's can come back at the same address); it is zeroed before it is freed, and freed on every way out,
@@ -2358,10 +2362,10 @@ int self_test(opqc_sycl_slhdsa* ctx) {
     if (!answers) return OPENPQC_ERR_SELF_TEST;
     const SetSizes z = sizes_of(ctx);
     constexpr std::size_t M = st::MESSAGE_BYTES;
-    // device memory: the seeds | M twice | pk | sk | the signature and its tampered copy | 2 verdicts (every
-    // part 8-byte aligned: n, |pk|, |sk| and |SIG| are multiples of 8)
+    // device memory: the seeds | M twice | pk | sk | the signature and its tampered copy | 2 verdicts, and 2 more
+    // for the verification on the variants (every part 8-byte aligned: n, |pk|, |sk| and |SIG| are multiples of 8)
     const std::size_t o_msg = 128, o_pk = o_msg + 2 * M, o_sk = o_pk + z.pk, o_sig = o_sk + z.sk,
-                      o_st = o_sig + 2 * z.sig, total = o_st + 2 * sizeof(std::int32_t);
+                      o_st = o_sig + 2 * z.sig, total = o_st + 4 * sizeof(std::int32_t);
     static_assert((128 + 2 * st::MESSAGE_BYTES) % 8 == 0);
     // the device memory's host copy: the inputs, then the pattern (may throw: before the device memory exists)
     std::vector<std::uint8_t> h(total, std::uint8_t{0xA5});
@@ -2416,9 +2420,22 @@ int self_test(opqc_sycl_slhdsa* ctx) {
             h[o_sig + z.sig + z.n] ^= 1;   // the tampered signature
             rc = put(o_sig + z.sig, z.sig);
         }
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+        // (given back on every way out: the calls can throw)
+        struct Restore {
+            opqc_sycl_slhdsa* owner;
+            unsigned variant;
+            ~Restore() { owner->experiment = variant; }
+        } restore{ctx, ctx->experiment};
+        ctx->experiment = 0;
+#endif
         if (rc == 0) rc = verify_any(ctx, d + o_sig, m, d + o_pk, true, status, 2);
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+        ctx->experiment = gpu::experiment::ALL;
+        if (rc == 0) rc = verify_any(ctx, d + o_sig, m, d + o_pk, true, status + 2, 2);
+#endif
         if (rc == 0) rc = get(o_pk, z.pk + z.sk);
-        if (rc == 0) rc = get(o_st, 2 * sizeof(std::int32_t));
+        if (rc == 0) rc = get(o_st, 4 * sizeof(std::int32_t));
         const int wiped = memory.wipe();
         if (rc == 0) rc = wiped;
         ctx->wipe_workspace();
@@ -2434,9 +2451,12 @@ int self_test(opqc_sycl_slhdsa* ctx) {
     ok = ok && std::memcmp(hash, answers->sk.data(), 32) == 0;
     opqc_sha3_256(hash, &h[o_sig], z.sig);
     ok = ok && std::memcmp(hash, answers->sig.data(), 32) == 0;
-    std::int32_t verdicts[2];
+    std::int32_t verdicts[4];
     std::memcpy(verdicts, &h[o_st], sizeof verdicts);
     ok = ok && verdicts[0] == 0 && verdicts[1] == OPENPQC_ERR_INVALID_SIGNATURE;
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+    ok = ok && verdicts[2] == 0 && verdicts[3] == OPENPQC_ERR_INVALID_SIGNATURE;   // on the variants
+#endif
     return ok ? 0 : OPENPQC_ERR_SELF_TEST;
 }
 #endif // OPQC_SLHDSA_SYCL_SELF_TEST

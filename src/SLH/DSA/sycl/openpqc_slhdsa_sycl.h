@@ -154,6 +154,9 @@
  * way out. A device that computes a wrong result, or skips part of the test, gets no
  * context and OPENPQC_ERR_SELF_TEST (-7); a device error, -2. It costs one KeyGen, one
  * signature and two verifications at create (measured: docs/GPU_ACCELERATION.md, Section 4.2).
+ * In a build with Verify's variants (Experiments, below) the two verifications run on the
+ * library's launches and once more on the variants', with verdicts of their own, so that the
+ * test has launched every kernel that a call of the context can, on whatever variant.
  */
 
 /*
@@ -326,13 +329,12 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_memcpy_async(opqc_sycl_slhdsa *
  * of 1 (a launch holds as many signatures as the workspace has room for in Verify's own sections, not
  * max_batch) and 2 (every signature gets a team of work-items, which share out the WOTS+ chains of a layer and
  * each walk theirs in one loop); 0: the library's launches, with which a context starts. KeyGen's pair-wise
- * consistency test keeps the library's launches. Every variant gives the same verdicts. Returns 0, or -1 for
- * NULL or another variant. */
+ * consistency test keeps the library's launches. Every variant gives the same verdicts, and its kernels have
+ * passed create's self-test where a build has it (Self-test). Returns 0, or -1 for NULL or another variant. */
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_set_experiment(opqc_sycl_slhdsa *ctx, unsigned variant);
 /* Testing interfaces of the experiments. set_initial_experiment: the variant (0 to 3) that the contexts which
  * the process creates from now on start with, in place of 0, so that a test program runs all its contexts on
- * a variant; create's self-test then verifies on it. The contexts that exist keep theirs. Returns 0, or -1 for
- * another value. set_verify_team, for the context's later calls on 2: verify_team, the work-items per
+ * a variant. The contexts that exist keep theirs. Returns 0, or -1 for another value. set_verify_team, for the context's later calls on 2: verify_team, the work-items per
  * signature (1 to 128; at most a chain each), or 0, with which a context starts, for a size chosen from the
  * launch's; verify_group, the largest work-group to use, at most what the device allows and 256, or 0, with
  * which a context starts, for that limit: a smaller one is for the tests, which a device with a low limit

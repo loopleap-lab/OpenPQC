@@ -723,8 +723,8 @@ line 28).
   every case but create's on each: the library's kernels, the three variants, and both variants with the in-step
   kernels in launches of every size (in chunks of 2 the backend would not take them), with the launches per chunk of
   each; and where the backend has create's self-test they check that it launched every kernel that KeyGen, signing
-  and verification then launch on the library's kernels, in calls of 1, 5 and 50 operations and of the first size
-  too large for a shared launch (769 on an RTX 2080 SUPER); the self-test does not run the variants' kernels.
+  and verification then launch on any variant, in calls of 1, 5 and 50 operations and of the first size too large
+  for a shared launch (769 on an RTX 2080 SUPER; left out where no launch of at most 4096 reaches it).
 
 ### Mutation checks
 
@@ -749,7 +749,10 @@ Algorithm 7, line 28 fails 13 vectors (in a FIPS build the module's self-test al
 the check of the number of hints), a Sign that ignores the range check of `sk_decode` fails the 6 malformed private
 keys, and a refusal that does not zero the signature fails them too; `mldsa_fresh` fails when KeyGen or hedged Sign
 reuses its random value, or when Core reports randomness without writing it; `mldsa_regs_asm` fails with Clang 23 on
-an `H` without the empty assembler statement and `disable_tail_calls` (a jump to the sponge at -O1 to -Os).
+an `H` without the empty assembler statement and `disable_tail_calls` (a jump to the sponge at -O1 to -Os). In a
+build with the variants, `mldsa_sycl_faults` fails when create's self-test leaves out its two runs of the in-step
+kernels in launches that are not shared: it has then launched 24 of the 26 kernels that the calls launch (a scratch
+copy of the backend, RTX 2080 SUPER, DPC++).
 
 ## Performance
 
@@ -996,8 +999,9 @@ variants against the library's kernels in the same build, ML-DSA-44 / -65 / -87:
 faster, one Sign 1.06 / 1.16 / 1.11×, one Verify 1.63 / 1.53 / 1.40×; Verify of 32 signatures 2.36 / 2.03 / 1.91×
 and of 512 1.56 / 1.60 / 1.47×; at 32,768 Sign 1.10 / 1.09 / 1.08× and Verify 1.11 / 1.11 / 1.07×, KeyGen
 unchanged from 1,024 on. The sizes at which the variants switch are fitted to that card. KeyGen's pair-wise
-consistency test keeps the library's kernels. `mldsa_sycl_faults` runs its cases on every variant
-([GPU tests](#gpu-tests)); create's self-test, where a build has it, does not run the variants' kernels.
+consistency test keeps the library's kernels. `mldsa_sycl_faults` runs its cases on every variant, and create's
+self-test, where a build has it, launches the variants' kernels too: six runs for one, since the size of a launch
+decides between kernels and the test's launches are small ([GPU tests](#gpu-tests)).
 
 ## Limits
 

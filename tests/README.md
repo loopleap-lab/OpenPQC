@@ -182,7 +182,7 @@ the launches that the variants' stages shape themselves go through two helpers o
 `launch_command_group`), which the tests count, leave out and make throw as they do `for_each_item` and
 `for_each_team`; SLH-DSA's verification cases take a call of three of Verify's own launches where a variant has
 them. Where the backend has create's self-test, they also check that it launched every kernel that KeyGen and the
-two other operations then launch on the library's launches; the self-test does not run the variants'.
+two other operations then launch on any variant, at sizes on both sides of those at which a variant changes kernels.
 
 ## CI presets
 

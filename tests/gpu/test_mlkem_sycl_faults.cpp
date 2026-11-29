@@ -84,9 +84,8 @@
 //              (on_variant), with the launches per chunk of each. The launches that the variants' stages shape
 //              themselves go through Core's launch_kernel and launch_command_group, renamed and counted as the
 //              others. success checks that the three calls make the launches that the cases count on
-//   kernels    (with the self-test of create) the kernels that keypair_derand, enc_derand and dec launch on the
-//              library's launches are all among those that create's self-test launched (a kernel: the type of its
-//              function); the self-test does not run the variants' launches
+//   kernels    (with the self-test of create) the kernels that keypair_derand, enc_derand and dec launch on every
+//              variant are all among those that create's self-test launched (a kernel: the type of its function)
 //
 // The two builds: test_mlkem_sycl_faults_pct compiles the backend with OPENPQC_MLKEM_KEYGEN_PCT and the developer
 // definition OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST, as FIPS 140-3 mode builds the library; test_mlkem_sycl_faults
@@ -1162,7 +1161,7 @@ int main(int argc, char** argv) {
         CHECK(on_variant(d, 0) == 0);
         failed_create(d);
         none_held("create");
-        self_test_kernels(d, o, 1);   // create's self-test does not run the variants' launches
+        self_test_kernels(d, o, VARIANTS);
         none_held("kernels");
         std::fflush(stdout);
     }

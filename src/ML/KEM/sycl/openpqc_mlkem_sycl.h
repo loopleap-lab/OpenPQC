@@ -110,7 +110,9 @@
  * developer definition OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST, with which the white-box
  * test mlkem_sycl_faults_pct compiles the backend. opqc_sycl_mlkem_create runs one
  * KeyGen, one Encaps and the Decaps of its ciphertext and of a tampered copy of it, of
- * fixed inputs, on the device.
+ * fixed inputs, on the device; in a build with the launch variants (Experiments, below)
+ * twice, on the library's launches and on the variants', so that it has launched
+ * every kernel that a call of the context can, on whatever variant.
  */
 
 /*
@@ -248,12 +250,12 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mlkem_memcpy_async(opqc_sycl_mlkem *ct
  * 1 (the PRF outputs of Encaps and Decaps in one launch for two) and 2 (stages that do not depend on each
  * other in one launch); 0: the library's launches, with which a context starts. 2 is taken on GPU devices
  * only: on another device the context keeps the library's launches for it (a CPU device was slower with it in
- * large calls), and the call still returns 0. Every variant gives the same bytes. Returns 0, or -1 for NULL or
- * another value. */
+ * large calls), and the call still returns 0. Every variant gives the same bytes, and its kernels have passed
+ * create's self-test where a build has it (Self-test). Returns 0, or -1 for NULL or another value. */
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mlkem_set_experiment(opqc_sycl_mlkem *ctx, unsigned variant);
 /* Testing interface: the variant (0 to 3) that the contexts which the process creates from now on start with,
- * in place of 0, so that a test program runs all its contexts on a variant, the self-test of create included;
- * the contexts that exist keep theirs. Returns 0, or -1 for another value. */
+ * in place of 0, so that a test program runs all its contexts on a variant; the contexts that exist keep theirs.
+ * Returns 0, or -1 for another value. */
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mlkem_testing_set_initial_experiment(unsigned variant);
 #endif
 

@@ -675,10 +675,11 @@ it then forces too, and in an ordinary build without either, reporting by name e
 applicable. In a build with the launch variants (`OPENPQC_PERF_EXPERIMENTS`) both compile the backend with them and
 run every case but create's on each of the four (the library's launches and the three variants), with the launches
 per chunk of each, which the success case checks against the calls' own; and `mlkem_sycl_faults_pct` checks that
-create's self-test launched every kernel that KeyGen, Encaps and Decaps then launch on the library's launches (the
-self-test does not run the variants'). Checked by mutation in a scratch copy of the backend (RTX 2080 SUPER,
-DPC++): the variants' pair-wise consistency test without the three values it sets to "failure" first fails case (h)
-on the three variants; without the statuses' alone it does not, since the two values of K and K′ still differ.
+create's self-test launched every kernel that KeyGen, Encaps and Decaps then launch on any variant. Checked by
+mutation in a scratch copy of the backend (RTX 2080 SUPER, DPC++): a self-test that leaves out its run on the
+variants fails that check (it has launched 11 of the 16 kernels), and the variants' pair-wise consistency test
+without the three values it sets to "failure" first fails case (h) on the three variants; without the statuses'
+alone it does not, since the two values of K and K′ still differ.
 
 `gpu_layout` checks that the workspaces that the GPU library reports equal those of the backends as the white-box
 tests compile them as built, so that the library has KeyGen's pair-wise consistency test in FIPS 140-3 mode and not in

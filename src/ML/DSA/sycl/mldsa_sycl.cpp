@@ -1358,8 +1358,8 @@ std::atomic<unsigned> initial_experiment{0};
 // `kinds`, a sum of TOGETHER and IN_STEP, 0 for the library's kernels and in every other build; the bytes of
 // H's output that sample_in_ball_in_step may take (fewer than 128 in tests only); the work-items that the
 // device holds at once (experiment::shares); and the sizes of a launch from which the hints and c are taken in
-// step (experiment::steps), which nothing in the library changes: the white-box test lowers them, so that its
-// small launches run the in-step kernels.
+// step (experiment::steps). Create's self-test sets the last three to what makes its small calls launch each kind
+// of kernel (self_test); nothing else changes them.
 struct Variant {
     unsigned kinds = 0;
     unsigned ball_bytes = 128;
@@ -1940,7 +1940,15 @@ int verify_any(opqc_sycl_mldsa* ctx, const std::uint8_t* sig, gpu::Messages msgs
 // with its context string under that key, and, in one call, the verification of that signature
 // and of a copy with one bit flipped (FIPS 204, Algorithms 2, 3 and 6-8). The SHA3-256 hashes of
 // pk, sk and the signature must be the CPU library's, and the status entries of the signature and
-// of the two verifications 0, 0 and OPENPQC_ERR_INVALID_SIGNATURE. Its device memory holds
+// of the two verifications 0, 0 and OPENPQC_ERR_INVALID_SIGNATURE. That is one run, on the library's
+// kernels. In a build with the variants (OPENPQC_PERF_EXPERIMENTS), on a device that takes them, five
+// more runs follow, so that the test has launched every kernel that a call of the context can, on
+// whatever variant: launches that are shared; the same with the hints and c in step, and with the
+// hints alone; and the in-step kernels in launches that are not shared. The size of a launch decides
+// between these in a call, and the test's launches are of one and two operations: each run sets what
+// the size would decide (Variant) and takes its answers as the first does. A run makes the key pair
+// and the signature only if their kernels are new in it; otherwise it verifies with those of the
+// first run. The context keeps the variant it had. Its device memory holds
 // no secret. All of it but the inputs is set to a pattern first (0xA5: no answer, and no status
 // the test accepts), so that only what the kernels write can pass: device memory is not cleared
 // when it is allocated, and the memory of an earlier self-test, with its answers, can come back at
@@ -2010,40 +2018,90 @@ int self_test(opqc_sycl_mldsa* ctx) {
     const auto get = [&](std::size_t off, std::size_t bytes) {
         return openpqc::gpu::copy(ctx, h.data() + off, d + off, bytes, true);
     };
-    int rc = put(0, total);   // the inputs, and the pattern everywhere else
-    if (rc == 0) rc = opqc_sycl_mldsa_keypair_derand(ctx, d + o_pk, d + o_sk, d, 1);
-    if (rc == 0)
-        rc = opqc_sycl_mldsa_sign_derand(ctx, d + o_sig, d + o_msg, offs, ctxstr, st::CONTEXT_BYTES, d + o_rnd,
-                                         d + o_sk, status, 1);
-    if (rc == 0) rc = get(o_pk, pk);
-    if (rc == 0) rc = get(o_sig, sig);
-    if (rc == 0) {
-        std::memcpy(&h[o_pk + pk], &h[o_pk], pk);        // the same key for both
-        std::memcpy(&h[o_sig + sig], &h[o_sig], sig);
-        h[o_sig + sig + st::TAMPERED_BYTE] ^= 1;          // the tampered signature
-        rc = put(o_pk + pk, pk);
+    // The runs: which kernels (kinds), and what the size of a launch would decide: whether launches are shared,
+    // and whether the hints and c are taken in step. `keys`, `signs`: whether the run makes the key pair and the
+    // signature, or takes those of the first run.
+    struct Run {
+        unsigned kinds;
+        bool shared, hints, ball, keys, signs;
+    };
+    std::vector<Run> runs = {{0, false, false, false, true, true}};   // the library's kernels
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    // (given back on every way out: the calls below can throw, as taking the context's lock can)
+    struct Restore {
+        opqc_sycl_mldsa* owner;
+        gpu::Variant variant;
+        ~Restore() { owner->experiment = variant; }
+    } restore{ctx, ctx->experiment};
+    if (ctx->on_gpu) {   // (set_variant: no other device takes a variant)
+        namespace ex = gpu::experiment;
+        runs.insert(runs.end(), {{ex::TOGETHER, true, false, false, true, true},    // shared launches
+                                 {ex::ALL, true, true, true, false, true},          //   with the hints and c in step
+                                 {ex::ALL, true, true, false, false, false},        //   with the hints in step
+                                 {ex::IN_STEP, false, true, true, false, false},    // in step, not shared
+                                 {ex::IN_STEP, false, true, false, false, false}});
     }
-    if (rc == 0) rc = put(o_sig + sig, sig);
-    if (rc == 0)
-        rc = opqc_sycl_mldsa_verify(ctx, d + o_sig, d + o_msg, offs, ctxstr, st::CONTEXT_BYTES, d + o_pk, status + 1,
-                                    2);
-    if (rc == 0) rc = get(o_sk, sk);
-    if (rc == 0) rc = get(o_st, 3 * sizeof(std::int32_t));
+#endif
+    std::vector<std::uint8_t> first;   // pk, sk and the signature of the first run, once they are the answers
+    int rc = 0;
+    bool ok = true;
+    for (std::size_t r = 0; r < runs.size() && rc == 0 && ok; r++) {
+        const Run& run = runs[r];
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+        ctx->experiment.kinds = run.kinds;
+        ctx->experiment.device_items = run.shared ? SIZE_MAX : 0;
+        ctx->experiment.hints_from = run.hints ? 1 : SIZE_MAX;
+        ctx->experiment.ball_from = run.ball ? 1 : SIZE_MAX;
+#endif
+        // the outputs: the pattern again, but for a key pair and a signature that the run does not make
+        std::fill(h.begin() + static_cast<std::ptrdiff_t>(o_pk), h.end(), std::uint8_t{0xA5});
+        if (!run.keys) {
+            std::memcpy(&h[o_pk], &first[0], pk);
+            std::memcpy(&h[o_sk], &first[pk], sk);
+        }
+        if (!run.signs) std::memcpy(&h[o_sig], &first[pk + sk], sig);
+        rc = r == 0 ? put(0, total) : put(o_pk, total - o_pk);   // the inputs once
+        if (rc == 0 && run.keys) rc = opqc_sycl_mldsa_keypair_derand(ctx, d + o_pk, d + o_sk, d, 1);
+        if (rc == 0 && run.signs)
+            rc = opqc_sycl_mldsa_sign_derand(ctx, d + o_sig, d + o_msg, offs, ctxstr, st::CONTEXT_BYTES, d + o_rnd,
+                                             d + o_sk, status, 1);
+        if (rc == 0) rc = get(o_pk, pk);
+        if (rc == 0) rc = get(o_sig, sig);
+        if (rc == 0) {
+            std::memcpy(&h[o_pk + pk], &h[o_pk], pk);        // the same key for both
+            std::memcpy(&h[o_sig + sig], &h[o_sig], sig);
+            h[o_sig + sig + st::TAMPERED_BYTE] ^= 1;          // the tampered signature
+            rc = put(o_pk + pk, pk);
+        }
+        if (rc == 0) rc = put(o_sig + sig, sig);
+        if (rc == 0)
+            rc = opqc_sycl_mldsa_verify(ctx, d + o_sig, d + o_msg, offs, ctxstr, st::CONTEXT_BYTES, d + o_pk,
+                                        status + 1, 2);
+        if (rc == 0) rc = get(o_sk, sk);
+        if (rc == 0) rc = get(o_st, 3 * sizeof(std::int32_t));
+        if (rc != 0) break;
+        std::uint8_t hash[32];
+        opqc_sha3_256(hash, &h[o_pk], pk);
+        ok = ok && std::memcmp(hash, answers->pk.data(), 32) == 0;
+        opqc_sha3_256(hash, &h[o_sk], sk);
+        ok = ok && std::memcmp(hash, answers->sk.data(), 32) == 0;
+        opqc_sha3_256(hash, &h[o_sig], sig);
+        ok = ok && std::memcmp(hash, answers->sig.data(), 32) == 0;
+        std::int32_t s[3];
+        std::memcpy(s, &h[o_st], sizeof s);
+        ok = ok && (s[0] == 0 || !run.signs) && s[1] == 0 && s[2] == OPENPQC_ERR_INVALID_SIGNATURE;
+        if (r == 0) {
+            first.assign(h.begin() + static_cast<std::ptrdiff_t>(o_pk), h.begin() + static_cast<std::ptrdiff_t>(o_pk + pk));
+            first.insert(first.end(), h.begin() + static_cast<std::ptrdiff_t>(o_sk),
+                         h.begin() + static_cast<std::ptrdiff_t>(o_sk + sk));
+            first.insert(first.end(), h.begin() + static_cast<std::ptrdiff_t>(o_sig),
+                         h.begin() + static_cast<std::ptrdiff_t>(o_sig + sig));
+        }
+    }
     const int wiped = memory.wipe();
     if (rc == 0) rc = wiped;
     if (rc == -2) return -2;
     if (rc != 0) return OPQC_SYCL_MLDSA_SELF_TEST_FAIL;   // a refusal or a failed pair-wise consistency test
-    std::uint8_t hash[32];
-    bool ok = true;
-    opqc_sha3_256(hash, &h[o_pk], pk);
-    ok = ok && std::memcmp(hash, answers->pk.data(), 32) == 0;
-    opqc_sha3_256(hash, &h[o_sk], sk);
-    ok = ok && std::memcmp(hash, answers->sk.data(), 32) == 0;
-    opqc_sha3_256(hash, &h[o_sig], sig);
-    ok = ok && std::memcmp(hash, answers->sig.data(), 32) == 0;
-    std::int32_t s[3];
-    std::memcpy(s, &h[o_st], sizeof s);
-    ok = ok && s[0] == 0 && s[1] == 0 && s[2] == OPENPQC_ERR_INVALID_SIGNATURE;
     return ok ? 0 : OPQC_SYCL_MLDSA_SELF_TEST_FAIL;
 }
 #endif // OPQC_MLDSA_SYCL_SELF_TEST

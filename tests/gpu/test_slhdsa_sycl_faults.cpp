@@ -60,9 +60,8 @@
 // launches and one signature more, the oracle's five in turn (Fixture), so that "chunk" above reads "launch". The
 // launch that a variant's stage shapes itself goes through Core's launch_kernel, renamed and counted as the others.
 // With the self-test of create:
-//   kernels    the kernels that keypair_derand, sign_derand and verify launch on the library's launches are all
-//              among those that create's self-test launched (a kernel: the type of its function); the self-test
-//              does not verify on the variants
+//   kernels    the kernels that keypair_derand, sign_derand and verify launch on every variant are all among those
+//              that create's self-test launched (a kernel: the type of its function)
 // test_slhdsa_sycl_faults_nopct compiles the backend without a definition of the test's own, as the library is
 // built: in an ordinary build with neither test, and it runs the cases above them and says by name that the
 // others do not apply (create there launches no kernel, and leaves the workspace zero); in FIPS 140-3 mode with
@@ -1188,7 +1187,7 @@ int main(int argc, char** argv) {
             if (!ran) continue;
 #if OPQC_SLHDSA_SYCL_SELF_TEST
             create_self_test(d, o);
-            self_test_kernels(d, o, 1);   // create's self-test does not verify on the variants
+            self_test_kernels(d, o, VARIANTS);
 #else
             create_without_self_test(d, o);
 #endif

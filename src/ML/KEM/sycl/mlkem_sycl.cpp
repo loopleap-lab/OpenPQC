@@ -1443,7 +1443,8 @@ int encaps_call(opqc_sycl_mlkem* ctx, std::uint8_t* ct, std::uint8_t* ss, const 
 }
 
 #if OPQC_MLKEM_SYCL_SELF_TEST
-// The self-test of create (CREATE_SELF_TEST; openpqc_mlkem_sycl.h, Self-test): KeyGen of the inputs of
+// The known-answer test of create's self-test (self_test, below), on the launches that the context's calls
+// run now: KeyGen of the inputs of
 // mlkem_sycl_self_test.hpp, Encaps under its key, and, in one call, the Decaps of the ciphertext and
 // of a tampered copy, on the context's device; the hashes of ek, dk and c and the keys must be the
 // CPU library's answers, and every status 0. Its device memory holds no secret. All of it but the
@@ -1453,7 +1454,7 @@ int encaps_call(opqc_sycl_mlkem* ctx, std::uint8_t* ct, std::uint8_t* ss, const 
 // Zero), where a device that ran no kernel would read them. It is zeroed before it is freed, and freed
 // on every way out, an exception included (taking the context's lock can throw std::system_error).
 // Returns 0, OPQC_SYCL_MLKEM_SELF_TEST_FAIL, -1 (no device memory) or -2.
-int self_test(opqc_sycl_mlkem* ctx) {
+int known_answers(opqc_sycl_mlkem* ctx) {
     namespace st = openpqc::mlkem::gpu::self_test;
     const st::Answers* answers = nullptr;
     for (const st::Answers& a : st::answers) {
@@ -1536,6 +1537,30 @@ int self_test(opqc_sycl_mlkem* ctx) {
     std::memcpy(st_values, &h[o_st], sizeof st_values);
     ok = ok && st_values[0] == 0 && st_values[1] == 0 && st_values[2] == 0;
     return ok ? 0 : OPQC_SYCL_MLKEM_SELF_TEST_FAIL;
+}
+
+// The self-test of create (CREATE_SELF_TEST; openpqc_mlkem_sycl.h, Self-test): the known-answer test on every
+// kernel that a call of the context can launch. On the library's launches; and, in a build with the launch
+// variants (OPENPQC_PERF_EXPERIMENTS), once more on the sum of the variants that the device takes, whose kernels
+// are those of each variant alone: a variant chosen later (opqc_sycl_mlkem_set_experiment) then launches nothing
+// that has not passed. The context keeps the variant it had. Returns what known_answers does.
+int self_test(opqc_sycl_mlkem* ctx) {
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+    // (given back on every way out: known_answers can throw, as taking the context's lock can)
+    struct Restore {
+        opqc_sycl_mlkem* owner;
+        unsigned variant;
+        ~Restore() { owner->experiment = variant; }
+    } restore{ctx, ctx->experiment};
+    namespace ex = gpu::experiment;
+    set_variant(ctx, 0);
+    int rc = known_answers(ctx);
+    set_variant(ctx, ex::PRF_ONCE | ex::SIDE_BY_SIDE);
+    if (rc == 0 && ctx->experiment != 0) rc = known_answers(ctx);
+    return rc;
+#else
+    return known_answers(ctx);
+#endif
 }
 #endif // OPQC_MLKEM_SYCL_SELF_TEST
 

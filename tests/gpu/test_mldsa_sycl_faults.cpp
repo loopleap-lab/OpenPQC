@@ -86,9 +86,9 @@
 //              per chunk of each. The launches that the variants' stages shape themselves go through Core's
 //              launch_kernel and launch_command_group, renamed and counted as the others
 //   kernels    (with the self-test of create) the kernels that keypair_derand, sign_derand and verify launch on
-//              the library's kernels, in calls of 1, 5 and 50 operations and of the first size that is too large
-//              for a shared launch, are all among those that create's self-test launched (a kernel: the type of
-//              its function); the self-test does not run the variants' kernels
+//              every variant, in calls of 1, 5 and 50 operations and of the first size that is too large for a
+//              shared launch, are all among those that create's self-test launched (a kernel: the type of its
+//              function)
 //
 // Usage: test_mldsa_sycl_faults[_nopct] [devices: all (default) or indices, e.g. 2 or 0,3]
 //        test_mldsa_sycl_faults[_nopct] layout: the workspace bytes of this build of the backend, for every level
@@ -1486,7 +1486,7 @@ int main(int argc, char** argv) {
         CHECK(on_variant(d, 0) == 0);
         self_test(d);
         freed();
-        self_test_kernels(d, 1);   // create's self-test does not run the variants' kernels
+        self_test_kernels(d, VARIANTS > 1 ? 4 : 1);   // 0 to 3, at the sizes the backend chooses
         freed();
     }
     std::printf("result: %s, ML-DSA-44 (%s, %s) on %zu device(s), %d failed check(s); USM allocations held after "

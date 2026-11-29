@@ -164,7 +164,15 @@
  * device, a KeyGen, a deterministic signature, and the verification of that
  * signature and of a tampered copy, of fixed inputs. It costs one call of each, and
  * on a device whose code is compiled at run time (Intel GPUs, AdaptiveCpp) that
- * compilation happens in create. Create zeroizes the whole workspace after the
+ * compilation happens in create. In a build with the variants (Experiments, below),
+ * on a GPU device, five more runs follow, so that the test has launched every kernel
+ * that a call of the context can, on whatever variant: with shared launches; with
+ * the hints and c in step as well, and with the hints alone; and with those in
+ * launches that are not shared. In a call the size of a launch decides between
+ * these; the test's launches are of one and two operations, and each run sets what
+ * the size would decide. A run makes the key pair and the signature again only
+ * where their kernels are other ones (one more key pair, two more signatures,
+ * five more verifications of the two). Create zeroizes the whole workspace after the
  * self-test, so that a new context holds none of its values (they are public, but
  * lie in sections that hold secrets otherwise); a context that fails there gives -2
  * and no context.
@@ -256,13 +264,12 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_sign_stats(const opqc_sycl_mldsa
  *      a warp stay in step
  * and 0 for the library's kernels, with which a context starts. On GPU devices only: a context on another
  * device keeps the library's kernels, and the call still returns 0. KeyGen's pair-wise consistency test keeps
- * the library's kernels. Every variant gives the same bytes. Returns 0, or -1 for NULL or another variant. */
+ * the library's kernels. Every variant gives the same bytes, and its kernels have passed create's self-test
+ * where a build has it (Self-test). Returns 0, or -1 for NULL or another variant. */
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa *ctx, unsigned variant);
 /* Testing interfaces of the experiments. set_initial_experiment: the variant (0 to 3) that the contexts which
  * the process creates from now on start with, in place of 0, so that a test program runs all its contexts on
- * a variant; create's self-test then runs on it as far as its calls are of a size that takes the variant's
- * kernels (one KeyGen, one signature, two verifications: those of 1, not those of 2). The contexts that exist
- * keep theirs. Returns 0, or -1 for another value. set_ball_bytes: the bytes of H's output that SampleInBall
+ * a variant. The contexts that exist keep theirs. Returns 0, or -1 for another value. set_ball_bytes: the bytes of H's output that SampleInBall
  * may take in the passes of 2 before it starts again with the scheme's function, at most 128, with which a
  * context starts; 0 for 128. Fewer make inputs take that way that otherwise never do. Returns 0, or -1 for
  * NULL or more than 128. */
