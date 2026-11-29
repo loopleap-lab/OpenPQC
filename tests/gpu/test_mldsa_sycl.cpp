@@ -1019,7 +1019,8 @@ int sticky(int device) {
 int main(int argc, char** argv) {
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)   // the tests mldsa_sycl_variant<N>: every context on that variant
     if (!openpqc_test::start_on_experiment("OPENPQC_MLDSA_SYCL_EXPERIMENT", "openpqc_mldsa_sycl",
-                                           opqc_sycl_mldsa_testing_set_initial_experiment))
+                                           opqc_sycl_mldsa_testing_set_initial_experiment,
+                                           opqc_sycl_mldsa_testing_set_any_device))
         return 1;
 #endif
     if (argc > 1 && std::strcmp(argv[1], "self-test-values") == 0) return print_self_test_values();

@@ -27,6 +27,17 @@ std::vector<sycl::device> all_devices();
 // the variable holds anything other than a decimal index of at most INT_MAX.
 bool select_device(int index, sycl::device& out);
 
+// The classes of devices that a choice made by measuring is tied to. A backend's launch variant (a build with
+// OPENPQC_PERF_EXPERIMENTS) runs only on the classes on which it was measured and kept; a device of any other
+// class keeps the library's kernels until one of its class has been measured (bench/measure_variants.py does
+// that; bench/README.md has the figures of the classes that were, and says how to add one).
+enum class DeviceClass {
+    nvidia_gpu,   // a GPU of NVIDIA (PCI vendor 0x10DE): measured
+    cpu,          // a CPU device: measured
+    other         // the GPUs of other vendors, accelerators: not measured
+};
+DeviceClass device_class(const sycl::device& d);
+
 // f() with every exception turned into the result -2
 template <class F>
 int guarded(F f) noexcept {

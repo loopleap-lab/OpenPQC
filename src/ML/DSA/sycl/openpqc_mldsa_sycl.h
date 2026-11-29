@@ -165,8 +165,8 @@
  * signature and of a tampered copy, of fixed inputs. It costs one call of each, and
  * on a device whose code is compiled at run time (Intel GPUs, AdaptiveCpp) that
  * compilation happens in create. In a build with the variants (Experiments, below),
- * on a GPU device, five more runs follow, so that the test has launched every kernel
- * that a call of the context can, on whatever variant: with shared launches; with
+ * on a device that takes them, five more runs follow, so that the test has launched
+ * every kernel that a call of the context can, on whatever variant: with shared launches; with
  * the hints and c in step as well, and with the hints alone; and with those in
  * launches that are not shared. In a call the size of a launch decides between
  * these; the test's launches are of one and two operations, and each run sets what
@@ -262,18 +262,24 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_sign_stats(const opqc_sycl_mldsa
  *   2  Verify unpacks the hints (in launches of 4 signatures or more), and Verify and Sign's rounds sample c (of
  *      48 work-items or more), in the same passes for every input and in registers, so that the work-items of
  *      a warp stay in step
- * and 0 for the library's kernels, with which a context starts. On GPU devices only: a context on another
- * device keeps the library's kernels, and the call still returns 0. KeyGen's pair-wise consistency test keeps
- * the library's kernels. Every variant gives the same bytes, and its kernels have passed create's self-test
- * where a build has it (Self-test). Returns 0, or -1 for NULL or another variant. */
+ * and 0 for the library's kernels, with which a context starts. A context takes a variant only on a device of
+ * a class on which the variant was measured and kept (bench/README.md, Device classes, has the figures): both
+ * on an NVIDIA GPU, none on a CPU device (slower there) or on any other device, whose class has not been
+ * measured. Such a context keeps the library's kernels, and the call still returns 0. KeyGen's pair-wise
+ * consistency test keeps the library's kernels. Every variant gives the same bytes, and its kernels have
+ * passed create's self-test where a build has it (Self-test). Returns 0, or -1 for NULL or another variant. */
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa *ctx, unsigned variant);
 /* Testing interfaces of the experiments. set_initial_experiment: the variant (0 to 3) that the contexts which
  * the process creates from now on start with, in place of 0, so that a test program runs all its contexts on
- * a variant. The contexts that exist keep theirs. Returns 0, or -1 for another value. set_ball_bytes: the bytes of H's output that SampleInBall
- * may take in the passes of 2 before it starts again with the scheme's function, at most 128, with which a
- * context starts; 0 for 128. Fewer make inputs take that way that otherwise never do. Returns 0, or -1 for
- * NULL or more than 128. */
+ * a variant. The contexts that exist keep theirs. Returns 0, or -1 for another value. set_any_device: whether
+ * the contexts that the process creates from now on take every variant on any device (any != 0), measured or
+ * not: for the programs that measure the variants on a device (bench/measure_variants.py) and for tests of the
+ * variants on every device. The contexts that exist keep what they take. set_ball_bytes: the bytes of H's
+ * output that SampleInBall may take in the passes of 2 before it starts again with the scheme's function, at
+ * most 128, with which a context starts; 0 for 128. Fewer make inputs take that way that otherwise never do.
+ * Returns 0, or -1 for NULL or more than 128. */
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_testing_set_initial_experiment(unsigned variant);
+OPENPQC_API void opqc_sycl_mldsa_testing_set_any_device(int any);
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_testing_set_ball_bytes(opqc_sycl_mldsa *ctx, unsigned ball_bytes);
 #endif
 

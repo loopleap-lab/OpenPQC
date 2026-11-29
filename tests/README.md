@@ -184,6 +184,13 @@ the launches that the variants' stages shape themselves go through two helpers o
 them. Where the backend has create's self-test, they also check that it launched every kernel that KeyGen and the
 two other operations then launch on any variant, at sizes on both sides of those at which a variant changes kernels.
 
+A context takes a variant only on a device of a class on which the variant was measured
+([bench](../bench/README.md#device-classes-of-the-launch-variants)). The fault-injection tests run the cases of the
+variants that a context of each device takes, and check the rule itself (case "device classes": what a context
+keeps of each variant on this device, nothing on a device of a class that was not measured, everything after the
+testing interface that lifts the rule). The tests that run on a variant lift it, as the programs behind the
+`*_sycl_variants` tests do, so that they test the variant on every device there is.
+
 `gpu_kernel_branches` (such a build, for an NVIDIA GPU) reads the PTX of the kernels as the compiler made them:
 `scripts/check_kernel_branches.py` finds every branch whose condition comes from device memory, every load or store
 whose address does and every division with such an operand, and `scripts/kernel_branches.policy` holds each kernel

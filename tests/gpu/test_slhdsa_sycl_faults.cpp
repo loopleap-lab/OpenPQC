@@ -408,8 +408,8 @@ struct Fixture {
         if (!ctx) return;
 #if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
         CHECK(opqc_sycl_slhdsa_set_experiment(ctx, VARIANT) == 0);
-        launch = opqc_sycl_slhdsa_verify_batch(ctx);
-        CHECK(launch >= BATCH && ((VARIANT & 1) != 0) == (launch > BATCH));
+        launch = opqc_sycl_slhdsa_verify_batch(ctx);   // of the variant as a context of the device takes it
+        CHECK(launch >= BATCH && ((ctx->experiment & 1) != 0) == (launch > BATCH));
         ops = (CHUNKS - 1) * launch + 1;
 #endif
         const auto alloc = [&](std::size_t bytes) {
@@ -1086,7 +1086,60 @@ int usage(const char* why) {
     return 2;
 }
 
+// The variant that a context of the device runs when it is asked for `variant`: what its device takes of it
+// (slhdsa_sycl.cpp, experiment::measured_on); `variant` itself in a build without the variants, and if no
+// context can be made (the cases then say so).
+unsigned taken_variant([[maybe_unused]] int device, [[maybe_unused]] int set, unsigned variant) {
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+    opqc_sycl_slhdsa* ctx = nullptr;
+    if (opqc_sycl_slhdsa_create(&ctx, set, BATCH, device) != 0 || !ctx) return variant;
+    CHECK(opqc_sycl_slhdsa_set_experiment(ctx, variant) == 0);
+    const unsigned taken = ctx->experiment;
+    opqc_sycl_slhdsa_destroy(ctx);
+    return taken;
+#else
+    return variant;
+#endif
+}
+
+// A context takes a variant only on a device of a class on which the variant was measured (experiment::
+// measured_on): what set_experiment leaves of each variant on this device, that a device of a class that was
+// not measured keeps the library's launches for every variant, and that the testing interface for measuring them
+// there (opqc_sycl_slhdsa_testing_set_any_device) makes a new context take them all.
+void device_classes([[maybe_unused]] int device, [[maybe_unused]] int set) {
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+    namespace ex = openpqc::slhdsa::gpu::experiment;
+    using openpqc::gpu::DeviceClass;
+    static_assert(ex::measured_on(DeviceClass::other) == 0, "a class that was not measured takes no variant");
+    constexpr unsigned ALL = ex::ALL;
+    sycl::device dev;
+    CHECK(openpqc::gpu::select_device(device, dev));
+    const unsigned measured = ex::measured_on(openpqc::gpu::device_class(dev));
+    opqc_sycl_slhdsa* ctx = nullptr;
+    CHECK(opqc_sycl_slhdsa_create(&ctx, set, BATCH, device) == 0 && ctx);
+    if (ctx) {
+        CHECK(ctx->measured == measured);
+        for (unsigned v = 0; v <= ALL; v++)
+            CHECK(opqc_sycl_slhdsa_set_experiment(ctx, v) == 0 && ctx->experiment == (v & measured));
+        ctx->measured = ex::measured_on(DeviceClass::other);
+        for (unsigned v = 0; v <= ALL; v++) CHECK(opqc_sycl_slhdsa_set_experiment(ctx, v) == 0 && ctx->experiment == 0);
+        opqc_sycl_slhdsa_destroy(ctx);
+    }
+    opqc_sycl_slhdsa_testing_set_any_device(1);
+    ctx = nullptr;
+    CHECK(opqc_sycl_slhdsa_create(&ctx, set, BATCH, device) == 0 && ctx);
+    if (ctx) {
+        CHECK(ctx->measured == ALL && opqc_sycl_slhdsa_set_experiment(ctx, ALL) == 0 && ctx->experiment == ALL);
+        opqc_sycl_slhdsa_destroy(ctx);
+    }
+    opqc_sycl_slhdsa_testing_set_any_device(0);
+    std::printf("  device classes: a context of this device takes variant %u of %u; none on a device that was not "
+                "measured\n", measured, ALL);
+#endif
+}
+
 } // namespace faults_test
+
 
 int main(int argc, char** argv) {
     using namespace faults_test;
@@ -1174,6 +1227,11 @@ int main(int argc, char** argv) {
             bool ran = true;
             for (unsigned v = 0; v < VARIANTS && ran; v++) {
                 VARIANT = v;
+                if (const unsigned taken = taken_variant(d, c.id, v); taken != v) {   // its cases ran above
+                    std::printf(" device %d %s: Verify's variant %u: a context of this device runs variant %u "
+                                "instead\n", d, c.name, v, taken);
+                    continue;
+                }
                 if (VARIANTS > 1) std::printf(" device %d %s: Verify's variant %u (0: the library's launches)\n", d, c.name, v);
                 long per_chunk = 0;
                 control(d, o, per_chunk);
@@ -1194,6 +1252,7 @@ int main(int argc, char** argv) {
             if (backend::KEYGEN_PCT) pct(d, o);
             else report(d, o, "pct", failures, TEST_ABSENT ": this build of the backend has no pair-wise "
                                                "consistency test");
+            device_classes(d, c.id);
         }
     }
     std::printf("result: %s, %zu set(s) on %zu device(s), %d failed check(s); the backend %s create's self-test, "

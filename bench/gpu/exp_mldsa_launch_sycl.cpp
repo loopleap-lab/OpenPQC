@@ -9,7 +9,9 @@
 //                              [device=-1] [ops=keygen,sign,verify] [variants=0,1] [lanes=1]
 //                              [modes=kernel]
 //    or: exp_mldsa_launch_sycl check [n=4096] [device=-1]
-// Variants: opqc_sycl_mldsa_set_experiment (0: the library's launches). A lane is a context of its own with its
+// Variants: opqc_sycl_mldsa_set_experiment (0: the library's launches), on any device: the program tells the
+// backend to take them where they were not measured too (opqc_sycl_mldsa_testing_set_any_device), since measuring
+// them there is what it is for (bench/measure_variants.py). A lane is a context of its own with its
 // buffers; the modes are those of exp_overlap_sycl.cpp (kernel: no copies; turn and ordered: every call with its
 // copies from and to page-locked host memory). Signing waits for every round, so its calls do not overlap from
 // one thread: sign runs on one lane only. Prints CSV; a row whose results are not the expected ones is reported
@@ -474,6 +476,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "no SYCL device\n");
         return 77;
     }
+    opqc_sycl_mldsa_testing_set_any_device(1);
     if (argc > 1 && std::strcmp(argv[1], "check") == 0) {
         const std::size_t n = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 4096;
         const int device = argc > 3 ? std::atoi(argv[3]) : -1;
@@ -517,7 +520,8 @@ int main(int argc, char** argv) {
         check(opqc_sycl_mldsa_create(&probe, level, 1, device), "context creation");
         const std::string name = opqc_sycl_mldsa_device_name(probe);
         nvidia = name.find("NVIDIA") != std::string::npos;
-        std::fprintf(stderr, "# %s on %s\n", opqc_sycl_implementation(), name.c_str());
+        std::fprintf(stderr, "# %s on %s (device class: %s)\n", opqc_sycl_implementation(), name.c_str(),
+                     opqc_sycl_device_class(device));
         opqc_sycl_mldsa_destroy(probe);
     }
     std::printf("impl,level,op,mode,variant,lanes,rounds,batch,median_s,p10_s,p90_s,ops_per_s,bytes_in,bytes_out,"

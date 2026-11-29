@@ -31,7 +31,7 @@ schemes share.
 | [`abi.hpp`](abi.hpp) | C++, header-only | The inline namespace (`library_v<version>`, ...) that gives the header-only C++ code its own names in the library's translation units |
 | [`CMakeLists.txt`](CMakeLists.txt) | CMake | Core's targets: the objects of the library `openpqc`, the tests' static libraries `openpqc_core`, `openpqc_core_testrng` and `openpqc_core_testrng_forward`, and `openpqc_core_sycl` |
 | [`sycl/openpqc_sycl.h`](sycl/openpqc_sycl.h) | C header | The SYCL devices of the GPU backends (internal): `opqc_sycl_device_count/name/platform`, `opqc_sycl_implementation`, selection by `OPENPQC_SYCL_DEVICE` ([Devices](#devices)) |
-| [`sycl/opqc_sycl_runtime.hpp`](sycl/opqc_sycl_runtime.hpp), [`sycl/opqc_sycl_runtime.cpp`](sycl/opqc_sycl_runtime.cpp) | SYCL 2020 | The device list, exceptions turned into error codes, the count of asynchronous errors (`asynchronous_errors`); library `openpqc_core_sycl` ([Devices](#devices)) |
+| [`sycl/opqc_sycl_runtime.hpp`](sycl/opqc_sycl_runtime.hpp), [`sycl/opqc_sycl_runtime.cpp`](sycl/opqc_sycl_runtime.cpp) | SYCL 2020 | The device list, the class of a device (`device_class`), exceptions turned into error codes, the count of asynchronous errors (`asynchronous_errors`); library `openpqc_core_sycl` ([Devices](#devices)) |
 | [`sycl/opqc_sycl_team.hpp`](sycl/opqc_sycl_team.hpp) | SYCL 2020 | How kernels share out work (`for_each_item`, `for_each_team`, `Team`), team reductions, clearing local memory, 16-byte stores ([Kernels](#kernels)) |
 | [`sycl/opqc_sycl_sponge.hpp`](sycl/opqc_sycl_sponge.hpp) | SYCL 2020 | The sponge in GPU kernels, on top of `opqc_keccak_f1600`, with the state in registers ([Kernels](#kernels)) |
 | [`sycl/opqc_sycl_sha2.hpp`](sycl/opqc_sycl_sha2.hpp) | SYCL 2020 | SHA-256 and SHA-512 in GPU kernels, on top of `opqc_sha256_compress_words` / `opqc_sha512_compress_words`, with HMAC and MGF1 ([Kernels](#kernels)) |
@@ -388,6 +388,12 @@ index, an index out of range, or a device index below −1 makes a backend's `cr
 `openpqc_gpu_create` with `OPENPQC_ERR_INVALID_ARGUMENT`); `opqc_sycl_device_name` and `opqc_sycl_device_platform`
 return "" when the SYCL runtime reports an error, and their string lives until the next call of the same function on
 the same thread.
+
+`device_class` (C: `opqc_sycl_device_class`) puts a device in one of three classes: a GPU of NVIDIA, a CPU device,
+or `other`. It serves the choices that were made by measuring: in a build with the backends' launch variants
+(`OPENPQC_PERF_EXPERIMENTS`) a context takes a variant only on a device of a class on which the variant was
+measured and kept, and `other` is every class that was not
+([bench](../../bench/README.md#device-classes-of-the-launch-variants)).
 
 ### Kernels
 

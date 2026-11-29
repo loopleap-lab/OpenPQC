@@ -1128,6 +1128,23 @@ void keygen_pct(sycl::queue& q, const Workspace& ws, const std::uint8_t* ek, con
 // the self-test of create included.
 std::atomic<unsigned> initial_experiment{0};
 
+// The variants that a context takes on a device of class c: those that were measured on a device of that class
+// and kept (bench/measure_variants.py; bench/README.md, Device classes, has the devices, the figures and the
+// calls that a variant makes slower). A class that was not measured takes none: its contexts keep the library's
+// launches.
+//   nvidia_gpu   both
+//   cpu          PRF_ONCE. Stages that share a launch keep a GPU busy that the library's launches leave idle;
+//                on a CPU device they made calls of 512 operations and more slower (Decaps of 4,096: 2.1 to
+//                2.5 times the library's time), though calls of up to 32 faster
+//   other        none: not measured
+constexpr unsigned measured_on(openpqc::gpu::DeviceClass c) {
+    using openpqc::gpu::DeviceClass;
+    return c == DeviceClass::nvidia_gpu ? PRF_ONCE | SIDE_BY_SIDE : c == DeviceClass::cpu ? PRF_ONCE : 0u;
+}
+// Whether the contexts created from now on take every variant on any device: not unless a program that measures
+// the variants, or tests them, has said so (opqc_sycl_mlkem_testing_set_any_device).
+std::atomic<bool> any_device{false};
+
 } // namespace experiment
 #endif // OPENPQC_MLKEM_SYCL_EXPERIMENTS
 
@@ -1157,7 +1174,7 @@ struct opqc_sycl_mlkem : openpqc::gpu::Context<openpqc::mlkem::gpu::SECTIONS> {
     std::unordered_map<void*, Allocation> allocations;   // under the lock
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
     unsigned experiment = 0;   // the launch variant the calls run (set_variant); 0: the library's launches
-    bool on_gpu = false;       // info::device::device_type is gpu
+    unsigned measured = 0;     // the variants that the context's device takes (experiment::measured_on)
 #endif
 
     opqc_sycl_mlkem(const sycl::device& dev, int lvl, std::size_t batch, const sycl::context* app)
@@ -1173,13 +1190,9 @@ using openpqc::mlkem::gpu::ENCAPS_SECRETS;
 using openpqc::mlkem::gpu::KEYGEN_SECRETS;
 
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-// The launch variant that the context's calls run from now on: `variant`, with SIDE_BY_SIDE only on a GPU.
-// Stages that share a launch keep a GPU busy that the library's launches leave idle; on the one CPU device
-// tried, AdaptiveCpp's OpenMP host device, they made calls of 512 operations and more slower (ML-KEM-768
-// Decaps of 4,096: 2.2 times the library's time), though calls of up to 32 faster. PRF_ONCE was never slower.
-void set_variant(opqc_sycl_mlkem* ctx, unsigned variant) {
-    ctx->experiment = ctx->on_gpu ? variant : variant & ~openpqc::mlkem::gpu::experiment::SIDE_BY_SIDE;
-}
+// The launch variant that the context's calls run from now on: what `variant` has of the variants that the
+// context's device takes (experiment::measured_on: those measured on its class of devices)
+void set_variant(opqc_sycl_mlkem* ctx, unsigned variant) { ctx->experiment = variant & ctx->measured; }
 #endif
 
 // Zeroizes the given secret workspace sections of the first `ops` operations; the memsets are
@@ -1639,8 +1652,10 @@ int create_context(opqc_sycl_mlkem** out, int level, std::size_t max_batch, int 
                             reinterpret_cast<std::uint32_t*>(extra),
                             reinterpret_cast<std::uint32_t*>(extra) + 1};
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-        ctx->on_gpu = dev.is_gpu();
-        set_variant(ctx.get(), gpu::experiment::initial_experiment.load());   // before the self-test
+        namespace ex = gpu::experiment;
+        ctx->measured = ex::any_device.load() ? ex::PRF_ONCE | ex::SIDE_BY_SIDE
+                                              : ex::measured_on(openpqc::gpu::device_class(dev));
+        set_variant(ctx.get(), ex::initial_experiment.load());   // before the self-test
 #endif
 #if OPQC_MLKEM_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
@@ -1721,12 +1736,14 @@ extern "C" int opqc_sycl_mlkem_set_experiment(opqc_sycl_mlkem* ctx, unsigned var
     return 0;
 }
 
-// Testing interface: the launch variant that the contexts created from now on start with (openpqc_mlkem_sycl.h)
+// Testing interfaces (openpqc_mlkem_sycl.h): the launch variant that the contexts created from now on start
+// with, and whether they take every variant on any device
 extern "C" int opqc_sycl_mlkem_testing_set_initial_experiment(unsigned variant) {
     if (variant > (gpu::experiment::PRF_ONCE | gpu::experiment::SIDE_BY_SIDE)) return -1;
     gpu::experiment::initial_experiment.store(variant);
     return 0;
 }
+extern "C" void opqc_sycl_mlkem_testing_set_any_device(int any) { gpu::experiment::any_device.store(any != 0); }
 #endif
 
 // Memory (Core/sycl/opqc_sycl_context.hpp). Every buffer handed out is remembered with its size,

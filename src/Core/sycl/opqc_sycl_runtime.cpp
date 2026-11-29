@@ -43,6 +43,13 @@ bool select_device(int index, sycl::device& out) {
     return true;
 }
 
+DeviceClass device_class(const sycl::device& d) {
+    if (d.is_cpu()) return DeviceClass::cpu;
+    // (AdaptiveCpp reports a CUDA device as a GPU and an accelerator at once: the GPU test comes first)
+    if (d.is_gpu() && d.get_info<sycl::info::device::vendor_id>() == 0x10DE) return DeviceClass::nvidia_gpu;
+    return DeviceClass::other;
+}
+
 namespace {
 std::atomic<std::uint64_t> asynchronous_error_count{0};   // one per process: this library is linked statically
 }
@@ -92,6 +99,21 @@ extern "C" int opqc_sycl_device_count(void) {
 extern "C" const char* opqc_sycl_device_name(int i) {
     return device_string(i, name_buffer,
                          [](const sycl::device& d) { return d.get_info<sycl::info::device::name>(); });
+}
+
+extern "C" const char* opqc_sycl_device_class(int i) {
+    try {
+        sycl::device device;
+        if (!openpqc::gpu::select_device(i, device)) return "";
+        switch (openpqc::gpu::device_class(device)) {
+        case openpqc::gpu::DeviceClass::nvidia_gpu: return "nvidia_gpu";
+        case openpqc::gpu::DeviceClass::cpu: return "cpu";
+        case openpqc::gpu::DeviceClass::other: break;
+        }
+        return "other";
+    } catch (...) {
+        return "";   // an exception must not reach a C caller
+    }
 }
 
 extern "C" const char* opqc_sycl_device_platform(int i) {

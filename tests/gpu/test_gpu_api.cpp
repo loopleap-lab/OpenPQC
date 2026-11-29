@@ -734,11 +734,14 @@ int main(int argc, char** argv) {
 #if defined(OPENPQC_GPU_API_TEST_EXPERIMENTS)   // every context of the three backends on the variant of its variable
     using openpqc_test::start_on_experiment;
     if (!start_on_experiment("OPENPQC_MLKEM_SYCL_EXPERIMENT", "openpqc_mlkem_sycl",
-                             opqc_sycl_mlkem_testing_set_initial_experiment) ||
+                             opqc_sycl_mlkem_testing_set_initial_experiment,
+                             opqc_sycl_mlkem_testing_set_any_device) ||
         !start_on_experiment("OPENPQC_MLDSA_SYCL_EXPERIMENT", "openpqc_mldsa_sycl",
-                             opqc_sycl_mldsa_testing_set_initial_experiment) ||
+                             opqc_sycl_mldsa_testing_set_initial_experiment,
+                             opqc_sycl_mldsa_testing_set_any_device) ||
         !start_on_experiment("OPENPQC_SLHDSA_SYCL_EXPERIMENT", "openpqc_slhdsa_sycl",
-                             opqc_sycl_slhdsa_testing_set_initial_experiment))
+                             opqc_sycl_slhdsa_testing_set_initial_experiment,
+                             opqc_sycl_slhdsa_testing_set_any_device))
         return 1;
 #endif
     const int count = openpqc_gpu_device_count();

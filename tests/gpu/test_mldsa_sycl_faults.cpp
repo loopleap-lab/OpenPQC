@@ -1251,7 +1251,8 @@ void self_test_kernels(int device, unsigned variants) {
         opqc_sycl_mldsa* probe = nullptr;
         Launches::reset();
         CHECK(opqc_sycl_mldsa_create(&probe, 44, 1, device) == 0);
-        if (probe && probe->on_gpu) unshared = probe->experiment.device_items / (2 * gpu_ns::TEAM) + 1;
+        if (probe && (probe->measured & gpu_ns::experiment::TOGETHER) != 0)
+            unshared = probe->experiment.device_items / (2 * gpu_ns::TEAM) + 1;
         opqc_sycl_mldsa_destroy(probe);
         if (unshared > 4096) unshared = 0;
     }
@@ -1396,7 +1397,44 @@ int answers(int argc, char** argv) {
 #endif
 }
 
+// A context takes a variant only on a device of a class on which the variant was measured (gpu_ns::experiment::
+// measured_on): what set_experiment leaves of each variant on this device, that a device of a class that was
+// not measured keeps the library's kernels for every variant, and that the testing interface for measuring them
+// there (opqc_sycl_mldsa_testing_set_any_device) makes a new context take them all.
+void device_classes([[maybe_unused]] int device) {
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    namespace ex = gpu_ns::experiment;
+    using openpqc::gpu::DeviceClass;
+    static_assert(ex::measured_on(DeviceClass::other) == 0, "a class that was not measured takes no variant");
+    constexpr unsigned ALL = ex::ALL;
+    sycl::device dev;
+    CHECK(openpqc::gpu::select_device(device, dev));
+    const unsigned measured = ex::measured_on(openpqc::gpu::device_class(dev));
+    opqc_sycl_mldsa* ctx = nullptr;
+    CHECK(opqc_sycl_mldsa_create(&ctx, 44, 1, device) == 0 && ctx);
+    if (ctx) {
+        CHECK(ctx->measured == measured);
+        for (unsigned v = 0; v <= ALL; v++)
+            CHECK(opqc_sycl_mldsa_set_experiment(ctx, v) == 0 && ctx->experiment.kinds == (v & measured));
+        ctx->measured = ex::measured_on(DeviceClass::other);
+        for (unsigned v = 0; v <= ALL; v++) CHECK(opqc_sycl_mldsa_set_experiment(ctx, v) == 0 && ctx->experiment.kinds == 0);
+        opqc_sycl_mldsa_destroy(ctx);
+    }
+    opqc_sycl_mldsa_testing_set_any_device(1);
+    ctx = nullptr;
+    CHECK(opqc_sycl_mldsa_create(&ctx, 44, 1, device) == 0 && ctx);
+    if (ctx) {
+        CHECK(ctx->measured == ALL && opqc_sycl_mldsa_set_experiment(ctx, ALL) == 0 && ctx->experiment.kinds == ALL);
+        opqc_sycl_mldsa_destroy(ctx);
+    }
+    opqc_sycl_mldsa_testing_set_any_device(0);
+    std::printf("  device classes: a context of this device takes variant %u of %u; none on a device that was not "
+                "measured\n", measured, ALL);
+#endif
+}
+
 } // namespace faults_test
+
 
 int main(int argc, char** argv) {
     using namespace faults_test;
@@ -1487,6 +1525,8 @@ int main(int argc, char** argv) {
         self_test(d);
         freed();
         self_test_kernels(d, VARIANTS > 1 ? 4 : 1);   // 0 to 3, at the sizes the backend chooses
+        freed();
+        device_classes(d);
         freed();
     }
     std::printf("result: %s, ML-DSA-44 (%s, %s) on %zu device(s), %d failed check(s); USM allocations held after "
