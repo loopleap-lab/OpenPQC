@@ -184,6 +184,16 @@ the launches that the variants' stages shape themselves go through two helpers o
 them. Where the backend has create's self-test, they also check that it launched every kernel that KeyGen and the
 two other operations then launch on any variant, at sizes on both sides of those at which a variant changes kernels.
 
+`gpu_kernel_branches` (such a build, for an NVIDIA GPU) reads the PTX of the kernels as the compiler made them:
+`scripts/check_kernel_branches.py` finds every branch whose condition comes from device memory, every load or store
+whose address does and every division with such an operand, and `scripts/kernel_branches.policy` holds each kernel
+of a variant to the library's kernels with the same work (no finding that they lack; none at all for work that is
+new and secret). A kernel without a line in the policy fails the test. DPC++: the script links the GPU library once
+more to keep the PTX, which takes as long as the library's own link and needs no device. AdaptiveCpp generates PTX
+when a kernel first runs on an NVIDIA GPU: the script runs the programs of the `*_sycl_variants` tests and reads
+the kernels that ran (skipped without such a GPU). The PTX is what the compiler hands to `ptxas`; the machine code
+is not read.
+
 ## CI presets
 
 `CMakePresets.json` holds the configurations that CI builds (build trees under `build-presets/`), with

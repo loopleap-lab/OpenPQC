@@ -1309,16 +1309,27 @@ workspace section a call used is zeroized after it, and the tree kernels clear t
 
 **Gaps on the GPU:**
 
-- **No automated constant-time verification of the kernels.** The kernels call the same functions as the valgrind-tested
-  CPU code, but a GPU compiler could still turn a select into a branch, or into a load from an address chosen by a
-  secret. That happened: the review of October 2026 found that both CUDA toolchains compiled ML-KEM's
+- **No complete constant-time verification of the kernels.** The kernels call the same functions as the
+  valgrind-tested CPU code, but a GPU compiler could still turn a select into a branch, or into a load from an address
+  chosen by a secret. That happened: the review of October 2026 found that both CUDA toolchains compiled ML-KEM's
   implicit-rejection select (`(K′ & m) | (K̄ & ~m)`) into a select between the two addresses and a single load
   (SASS `SEL`, then `LDG`). The mask now passes through device memory (§4.7), and the SASS was read again; this is a
   review of the generated code, not a measurement. GPU compilers prefer predication and select instructions, and the
-  GPU code has no value barriers (there is no device-side equivalent). Candidates for checking are Owl [P42], a
-  differential tracer for CUDA, comparing address and branch traces for two different secrets, and reviewing the
-  generated SASS or SPIR-V for branches on secret registers. Until device timing has been measured, the backends are
-  not meant for GPUs shared with untrusted code.
+  GPU code has no value barriers (there is no device-side equivalent).
+
+  What a script checks: `scripts/check_kernel_branches.py` reads the PTX that DPC++ and AdaptiveCpp generate for
+  NVIDIA GPUs and finds, in every kernel, the branches whose condition comes from device memory, the loads and
+  stores whose address does, and the divisions with such an operand. It cannot tell a secret from public data, so it
+  does not judge the library's kernels. It holds every kernel of a launch variant (`OPENPQC_PERF_EXPERIMENTS`) to
+  the library's kernels with the same work: no such branch, address or division that they lack, and none at all
+  where the work is new and secret (`scripts/kernel_branches.policy` has a line for every kernel, and a kernel
+  without one fails; test `gpu_kernel_branches`). What it does not reach: the machine code that `ptxas` makes of
+  the PTX, where the select above became `SEL` and `LDG`; SPIR-V and the code of CPU devices; and a leak in a
+  library kernel, which is the reference.
+
+  Candidates for checking more are Owl [P42], a differential tracer for CUDA, comparing address and branch traces
+  for two different secrets, and reading the generated SASS or SPIR-V for branches on secret registers. Until device
+  timing has been measured, the backends are not meant for GPUs shared with untrusted code.
 - **Power and frequency channels** [P39] cannot be closed in software and are out of scope, as in mlkem-native's CPU
   threat model.
 - **Batching aggregates timing.** A co-tenant can observe batch-level timing, so a service should not mix operations of

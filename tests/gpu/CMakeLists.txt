@@ -312,4 +312,28 @@ if(OPENPQC_HAVE_SYCL)
             endif()
         endforeach()
     endif()
+
+    # A build with OPENPQC_PERF_EXPERIMENTS: gpu_kernel_branches reads the PTX of the kernels as the compiler made
+    # them for an NVIDIA GPU (scripts/check_kernel_branches.py, with scripts/kernel_branches.policy): a kernel of a
+    # launch variant may have no branch on data, no address from data and no division of data that the library's
+    # kernels with the same work lack, and every kernel has a line in the policy. DPC++ generates the PTX when it
+    # links: the script links the GPU library once more, into a directory of its own, and keeps the driver's
+    # temporary files (as long as the library's own link; no device). AdaptiveCpp generates PTX when a kernel
+    # first runs on an NVIDIA GPU: the script runs the three programs that compare every variant with the library
+    # (bench/gpu/exp_*_sycl.cpp, "check") with a kernel cache of their own and reads what they left, the kernels
+    # that ran (skipped without an NVIDIA GPU).
+    if(OPENPQC_PERF_EXPERIMENTS AND Python3_Interpreter_FOUND)
+        set(_openpqc_kernel_check ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/scripts/check_kernel_branches.py)
+        if(OPENPQC_SYCL_IMPL STREQUAL "DPC++" AND OPENPQC_SYCL_TARGETS MATCHES "nvptx64" AND OPENPQC_SYCL_SHARED)
+            add_test(NAME gpu_kernel_branches COMMAND ${_openpqc_kernel_check} --dpcpp-link ${CMAKE_BINARY_DIR})
+            set_tests_properties(gpu_kernel_branches PROPERTIES LABELS gpu TIMEOUT 3600)
+        elseif(OPENPQC_SYCL_IMPL STREQUAL "AdaptiveCpp" AND OPENPQC_BUILD_BENCHMARKS)
+            add_test(NAME gpu_kernel_branches
+                     COMMAND ${_openpqc_kernel_check} --partial --skip-without-ptx
+                             --acpp-run "$<TARGET_FILE:exp_mlkem_launch_sycl> check 4096"
+                             --acpp-run "$<TARGET_FILE:exp_mldsa_launch_sycl> check"
+                             --acpp-run "$<TARGET_FILE:exp_slhdsa_verify_sycl> check")
+            set_tests_properties(gpu_kernel_branches PROPERTIES LABELS gpu TIMEOUT 3600 SKIP_RETURN_CODE 77)
+        endif()
+    endif()
 endif()

@@ -1,0 +1,130 @@
+# Copyright (c) The OpenPQC project authors
+# SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
+#
+# kernel_branches.policy  --  what scripts/check_kernel_branches.py holds every GPU kernel to
+#
+# One line for every kernel of the three SYCL backends, named by the functions whose lambdas it runs, without
+# their namespaces but for `experiment`, the namespace of the launch variants' own functions:
+#     library  KERNEL                    a kernel of the library (the launches that every context starts with)
+#     variant  KERNEL <= KERNEL + ...    a kernel of a launch variant (OPENPQC_PERF_EXPERIMENTS): each of its
+#                                        branches on data, addresses from data and divisions of data is one
+#                                        that the named library kernels have, and it has no more of it
+#     variant  KERNEL <= nothing         a kernel of a variant with none
+#     ... + [N branch WHAT]              N findings that the line itself allows; the comment says why
+#     ... + [any branch with WHAT]       any number of branches whose condition has the comparison WHAT
+#     public   KERNEL                    a kernel that handles nothing secret
+#     scheme   ML_KEM                    in the lines that follow, P is a parameter set of that scheme
+#     A | B                              a kernel that DPC++ and AdaptiveCpp name differently
+#     optional library KERNEL            a line for a kernel that only some builds have
+# A new kernel fails the check until it has a line here. For a kernel that handles secrets, write the line that
+# holds it to the most: "<= nothing" if the library has no kernel with the same work.
+
+# --- Core ---------------------------------------------------------------------------------------------------
+library  fill<int> | fill_kernel_usm<int>     # sycl::queue::fill (DPC++'s name | AdaptiveCpp's): zeros
+library  put_context                     # the context string of a call into the workspace
+# the GPU API (include/openpqc/sycl.cpp): the status of a message outside its buffer and of a key pair that
+# failed the pair-wise consistency test (zeros in place of pk), and the empty task of openpqc_gpu_event
+library  mark_out_of_range
+library  mark_failed_pairs
+library  openpqc_gpu_event
+
+# --- ML-KEM (FIPS 203) --------------------------------------------------------------------------------------
+# The library's only branches on data are the rejection sampling of the matrix (SampleNTT, Algorithm 7), on
+# bytes of XOF(rho, j, i): rho is public.
+scheme   ML_KEM
+library  keygen_seed<P>
+library  sample_matrix<P, T>
+library  prf<P, E>
+library  keygen_arith<P>
+library  hash_ek<P>
+library  encaps_seed
+library  encrypt<P, T>
+library  decrypt<P>
+library  decaps_hash<P>
+# KeyGen's pair-wise consistency test (FIPS 140-3 mode): its Encaps and Decaps are the operations' kernels; its
+# own kernel compares K with K' over all their bytes and then branches once, on the verdict, which is public.
+optional library  keygen_pct<P>
+
+# PRF_ONCE: one launch for the PRF outputs of s, e (KeyGen) or y, e1, e2 (Encaps, Decaps), and their CBD: secret
+variant  experiment::prf_item<P>  <=  nothing
+# SIDE_BY_SIDE: the matrix beside the stage that needs nothing of it. The items beside it hash secrets (the PRF;
+# G(m || H(ek)); in Decaps the check of dk, the re-encryption's seed and the implicit-rejection key) and the team
+# decrypts: all of that may add nothing to the matrix's rejection sampling.
+variant  experiment::prf_item<P> & experiment::sample_matrix_item<P, false>  <=  sample_matrix<P, false>
+variant  experiment::encaps_hash_item<P> & experiment::sample_matrix_item<P, true>  <=  sample_matrix<P, true>
+variant  experiment::decaps_seed<P>  <=  nothing
+variant  experiment::decaps_check_item<P> & experiment::decaps_reject_item<P> & experiment::decrypt_team<P> & experiment::sample_matrix_item<P, true>  <=  sample_matrix<P, true>
+# the verdict of the pair-wise consistency test after the Encaps and Decaps of a variant: the library's kernel again
+optional variant  experiment::keygen_pct<P>  <=  keygen_pct<P>
+
+# --- ML-DSA (FIPS 204) --------------------------------------------------------------------------------------
+# The library's branches on data: ExpandA and ExpandS (rejection sampling, Algorithms 30 and 31), SampleInBall
+# (Algorithm 29, on the challenge c~), the lengths of messages, the hints of a signature (Algorithm 21), and the
+# lists and results of the signing rounds (which signatures a round still holds).
+scheme   ML_DSA
+library  keygen_seed<P>
+library  expand_a_work<P>
+library  expand_s_work<P>
+library  keygen_arith<P>
+library  hash_pk_work<P>
+library  sign_prepare_work<P, M>
+library  sign_setup_work<P>
+library  expand_mask<P>
+library  sign_commit<P>
+library  sign_challenge<P, false>
+library  sign_respond<P>
+library  sign_select<P>
+library  sign<P, M, ContextQueue, NoProbe>
+library  verify_prepare_work<P, M, true, true, 0u>
+library  verify_arith_work<P>
+library  verify_final<P>
+# KeyGen's pair-wise consistency test (FIPS 140-3 mode) signs and verifies with the kernels above, and zeroizes the
+# key pairs that failed: a branch on the test's verdict, which is public.
+optional library  discard_failed_pairs<P>
+
+# TOGETHER: stages that need nothing of each other in one launch. KeyGen: A beside s1, s2 (secret). Sign: A
+# beside the decoding of sk (secret) and mu.
+variant  expand_a_work<P> & expand_s_work<P>  <=  expand_a_work<P> + expand_s_work<P>
+variant  expand_a_work<P> & sign_prepare_work<P, M> & sign_setup_work<P>  <=  expand_a_work<P> + sign_prepare_work<P, M> + sign_setup_work<P>
+
+# IN_STEP in Sign: SampleInBall in the same passes for every challenge (mldsa_sycl_in_step.hpp), on H(c~), where
+# the library's kernel runs the scheme's function, whose loops H(c~) decides too. What the passes may add are
+# branches on H(c~): those that test the count of positions taken against 256 (alone after the passes, when a
+# c~ needs the scheme's function after all; within the passes where a compiler does not make the choice of a
+# position a select: AdaptiveCpp), and the choice of 0 or +-1 for a coefficient of c (two, DPC++). The challenge
+# is part of the signature, and the library's kernel branches on it in the rounds that are rejected as well.
+variant  sign_challenge<P, true>  <=  sign_challenge<P, false> + [any branch with lt.u32(data, 256)] + [2 branch eq.b64(data, 0)]
+
+# Verify's kernels on a variant handle the public key, the signature and the message: nothing secret. TOGETHER:
+# tr, A and the hints, then the arithmetic beside mu (the library's verify_prepare_work does the hints and mu in
+# one kernel). IN_STEP: HintBitUnpack (last argument 1u), and SampleInBall too (3u), in the same passes.
+public   expand_a_work<P> & hash_pk_work<P> & verify_prepare_work<P, true, false, true, I>
+public   expand_a_work<P> & verify_prepare_work<P, false, false, true, I>
+public   verify_arith_work<P> & verify_prepare_work<P, M, true, false, 0u>
+public   verify_prepare_work<P, M, true, true, 1u>
+public   verify_prepare_work<P, M, true, true, 3u>
+
+# --- SLH-DSA (FIPS 205) -------------------------------------------------------------------------------------
+# The library's branches on data are on the digest of the message, the indices taken from it, the digits of
+# public messages and the lengths of messages; secrets only enter hash functions.
+scheme   SLH_DSA
+library  chunk_messages
+library  seed_states<P>
+library  message_digest<P>
+library  fors_leaves<P>
+library  tree_stage
+library  fors_pk<P>
+library  wots_leaves<P>
+library  wots_digits<P>
+library  wots_chains<P>
+library  wots_sign<P>
+library  keygen_finish<P>
+library  verify_fors<P>
+library  verify_ht<P>
+# KeyGen's pair-wise consistency test (FIPS 140-3 mode): the verdict, and the zeroization of a pair that failed
+optional library  keygen_pct<P>
+
+# Verify's variants: the signature, the public key and the message, nothing secret. The team kernel orders the
+# chains of a signature by their length (chain_order): stores at positions from the digits, and a division.
+variant  experiment::verify_fors_one_h<P>  <=  verify_fors<P>
+public   experiment::verify_ht_team<P>
