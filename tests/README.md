@@ -176,8 +176,13 @@ signatures whose hints are changed in six ways). For SLH-DSA it adds
 team size against the CPU library's verdicts). The three variables are the tests' own: the test program reads its
 variable and gives the variant to the backend's testing interface before it creates a context
 (`gpu/test_experiment.hpp`), and a value that is no variant fails the test; the library reads none of them.
-`gpu_api_variant3` is `test_gpu_api` built once more on `openpqc_sycl_testing`, which exports those interfaces. The
-fault-injection tests compile the backends without the variants and do not run on them.
+`gpu_api_variant3` is `test_gpu_api` built once more on `openpqc_sycl_testing`, which exports those interfaces. In
+such a build the fault-injection tests compile the backends with their variants and run their cases on each of them:
+the launches that the variants' stages shape themselves go through two helpers of Core (`launch_kernel`,
+`launch_command_group`), which the tests count, leave out and make throw as they do `for_each_item` and
+`for_each_team`; SLH-DSA's verification cases take a call of three of Verify's own launches where a variant has
+them. Where the backend has create's self-test, they also check that it launched every kernel that KeyGen and the
+two other operations then launch on the library's launches; the self-test does not run the variants'.
 
 ## CI presets
 

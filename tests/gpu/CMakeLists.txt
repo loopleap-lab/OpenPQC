@@ -72,6 +72,9 @@ if(OPENPQC_HAVE_SYCL)
             target_compile_definitions(${target} PRIVATE OPENPQC_TEST_FAULTS_PCT)
         endif()
         openpqc_sycl_sources(${target} test_mlkem_sycl_faults.cpp)
+        if(OPENPQC_PERF_EXPERIMENTS)   # the backend with its variants: the cases run on each of them
+            target_compile_definitions(${target} PRIVATE OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+        endif()
         add_test(NAME mlkem_sycl_faults${variant} COMMAND ${target})
         set_tests_properties(mlkem_sycl_faults${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800)
     endforeach()
@@ -84,7 +87,7 @@ if(OPENPQC_HAVE_SYCL)
     # backends' testing interfaces (test_gpu_api_experiments); gpu_api stays on the library that applications link.
     # mlkem_sycl_variants: every variant against the library's launches byte for byte, for calls of 1 to 1000
     # operations with refused keys and a changed ciphertext among them (bench/gpu/exp_mlkem_launch_sycl.cpp, "check").
-    # The white-box tests above count the library's launches: no variant runs with injected faults.
+    # The white-box tests above compile the backend with its variants in such a build, and run their cases on each.
     if(OPENPQC_PERF_EXPERIMENTS)
         target_compile_definitions(test_mlkem_sycl PRIVATE OPENPQC_MLKEM_SYCL_EXPERIMENTS)
         foreach(variant IN ITEMS 1 2 3)
@@ -139,6 +142,9 @@ if(OPENPQC_HAVE_SYCL)
             target_compile_definitions(${target} PRIVATE OPENPQC_TEST_FAULTS_NO_PCT)
         endif()
         openpqc_sycl_sources(${target} test_mldsa_sycl_faults.cpp)
+        if(OPENPQC_PERF_EXPERIMENTS)   # the backend with its variants: the cases run on each of them
+            target_compile_definitions(${target} PRIVATE OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+        endif()
         add_test(NAME mldsa_sycl_faults${variant} COMMAND ${target})
         set_tests_properties(mldsa_sycl_faults${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800)
     endforeach()
@@ -151,8 +157,8 @@ if(OPENPQC_HAVE_SYCL)
     # and malformed hints and of c~ (no device). mldsa_sycl_variants: every variant against the library's kernels
     # byte for byte, for calls of 1 to 4096 operations with a refused key and changed signatures among them, the
     # hints changed in six ways (bench/gpu/exp_mldsa_launch_sycl.cpp, "check"). The white-box tests above compile
-    # the backend without the variants: none runs with injected faults, and KeyGen's pair-wise consistency test keeps
-    # the library's kernels.
+    # the backend with its variants in such a build and run their cases on each, with the in-step kernels in the
+    # launches of every size too; KeyGen's pair-wise consistency test keeps the library's kernels.
     if(OPENPQC_PERF_EXPERIMENTS)
         target_compile_definitions(test_mldsa_sycl PRIVATE OPENPQC_MLDSA_SYCL_EXPERIMENTS)
         foreach(variant IN ITEMS 1 2 3)
@@ -187,8 +193,9 @@ if(OPENPQC_HAVE_SYCL)
     # context (OPENPQC_SLHDSA_SYCL_EXPERIMENT, as for ML-KEM above), so that create's self-test verifies on it too.
     # slhdsa_sycl_variants: every variant, with every team size, against the CPU library's verdicts on signatures
     # changed in every chain value and path node, in calls of one and of several launches
-    # (bench/gpu/exp_slhdsa_verify_sycl.cpp, "check"). The white-box tests below compile the backend without the
-    # variants: none runs with injected faults, and KeyGen's pair-wise consistency test keeps the library's Verify.
+    # (bench/gpu/exp_slhdsa_verify_sycl.cpp, "check"). The white-box tests below compile the backend with the
+    # variants in such a build and run their verification cases on each, in calls of three of Verify's own launches
+    # where a variant has them; KeyGen's pair-wise consistency test keeps the library's Verify.
     if(OPENPQC_PERF_EXPERIMENTS)
         target_compile_definitions(test_slhdsa_sycl PRIVATE OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
         foreach(variant IN ITEMS 1 2 3)
@@ -224,6 +231,9 @@ if(OPENPQC_HAVE_SYCL)
             target_compile_definitions(${target} PRIVATE OPENPQC_TEST_FAULTS_NO_PCT)
         endif()
         openpqc_sycl_sources(${target} test_slhdsa_sycl_faults.cpp)
+        if(OPENPQC_PERF_EXPERIMENTS)   # the backend with its variants: the cases run on each of them
+            target_compile_definitions(${target} PRIVATE OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+        endif()
         add_test(NAME slhdsa_sycl_faults${variant} COMMAND ${target})
         set_tests_properties(slhdsa_sycl_faults${variant} PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu TIMEOUT 1800)
     endforeach()

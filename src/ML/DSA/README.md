@@ -718,7 +718,13 @@ line 28).
   call returns -6, that pair's keys are zero and the others are the CPU's keys), create's self-test and a create whose
   lock throws (Core's count of USM allocations, a count compiled into tests only, must be 0 after every case), and
   `sign_stats` after calls that are refused or launch nothing; in a FIPS build `_nopct` compiles the backend with
-  `OPENPQC_FIPS140_3` alone, fails unless that turns both tests on, and runs their cases on it.
+  `OPENPQC_FIPS140_3` alone, fails unless that turns both tests on, and runs their cases on it. In a build with the
+  variants (`OPENPQC_PERF_EXPERIMENTS`; [Experiments](#experiments)) both compile the backend with them and run
+  every case but create's on each: the library's kernels, the three variants, and both variants with the in-step
+  kernels in launches of every size (in chunks of 2 the backend would not take them), with the launches per chunk of
+  each; and where the backend has create's self-test they check that it launched every kernel that KeyGen, signing
+  and verification then launch on the library's kernels, in calls of 1, 5 and 50 operations and of the first size
+  too large for a shared launch (769 on an RTX 2080 SUPER); the self-test does not run the variants' kernels.
 
 ### Mutation checks
 
@@ -990,7 +996,8 @@ variants against the library's kernels in the same build, ML-DSA-44 / -65 / -87:
 faster, one Sign 1.06 / 1.16 / 1.11×, one Verify 1.63 / 1.53 / 1.40×; Verify of 32 signatures 2.36 / 2.03 / 1.91×
 and of 512 1.56 / 1.60 / 1.47×; at 32,768 Sign 1.10 / 1.09 / 1.08× and Verify 1.11 / 1.11 / 1.07×, KeyGen
 unchanged from 1,024 on. The sizes at which the variants switch are fitted to that card. KeyGen's pair-wise
-consistency test keeps the library's kernels, and no fault-injection test runs on the variants.
+consistency test keeps the library's kernels. `mldsa_sycl_faults` runs its cases on every variant
+([GPU tests](#gpu-tests)); create's self-test, where a build has it, does not run the variants' kernels.
 
 ## Limits
 

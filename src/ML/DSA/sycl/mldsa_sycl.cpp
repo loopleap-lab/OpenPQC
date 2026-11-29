@@ -1268,9 +1268,10 @@ constexpr bool shares(std::size_t n, std::size_t device_items) { return 2 * TEAM
 // passes than the scheme's, whose loops cost little while few work-items share a warp: each from the size at
 // which the two took the same time on that card, for the three parameter sets (the hints 3 to 4; c 32 to 64).
 constexpr std::size_t HINTS_IN_STEP_FROM = 4, BALL_IN_STEP_FROM = 48;
-constexpr unsigned steps(unsigned kinds, std::size_t work_items) {
+constexpr unsigned steps(unsigned kinds, std::size_t work_items, std::size_t hints_from = HINTS_IN_STEP_FROM,
+                         std::size_t ball_from = BALL_IN_STEP_FROM) {
     if ((kinds & IN_STEP) == 0) return 0;
-    return (work_items >= HINTS_IN_STEP_FROM ? STEP_HINTS : 0) | (work_items >= BALL_IN_STEP_FROM ? STEP_BALL : 0);
+    return (work_items >= hints_from ? STEP_HINTS : 0) | (work_items >= ball_from ? STEP_BALL : 0);
 }
 
 static_assert(TEAMS * TEAM == HASH_GROUP, "teams and single work-items share a launch in work-groups of one size");
@@ -1292,13 +1293,14 @@ OPQC_KERNEL_INLINE inline void item_of(std::size_t i, const Items<F>& first, con
 // work-groups, as for_each_team has them (only they reach barriers and use local memory), then the items
 template <class... F>
 void together(sycl::queue& q, const Items<F>&... items) {
-    q.parallel_for(sycl::nd_range<1>((whole_groups(items.n) + ...), HASH_GROUP),
-                   [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE { item_of(it.get_global_id(0), items...); });
+    openpqc::gpu::launch_kernel(
+            q, (whole_groups(items.n) + ...), HASH_GROUP,
+            [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE { item_of(it.get_global_id(0), items...); });
 }
 template <class T, class... F>
 void together(sycl::queue& q, const Teams<T>& teams, const Items<F>&... items) {
     const std::size_t team_items = (teams.n + TEAMS - 1) / TEAMS * HASH_GROUP;
-    q.submit([&](sycl::handler& h) {
+    openpqc::gpu::launch_command_group(q, [&](sycl::handler& h) {
         sycl::local_accessor<std::uint32_t, 1> local(sycl::range<1>(TEAMS * BATCH * MLDSA_N), h);
         h.parallel_for(sycl::nd_range<1>(team_items + (whole_groups(items.n) + ...), HASH_GROUP),
                        [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
@@ -1354,12 +1356,17 @@ std::atomic<unsigned> initial_experiment{0};
 
 // The variant of a call to one of the three, of a build with OPENPQC_PERF_EXPERIMENTS (experiment, above):
 // `kinds`, a sum of TOGETHER and IN_STEP, 0 for the library's kernels and in every other build; the bytes of
-// H's output that sample_in_ball_in_step may take (fewer than 128 in tests only); and the work-items that the
-// device holds at once (experiment::shares).
+// H's output that sample_in_ball_in_step may take (fewer than 128 in tests only); the work-items that the
+// device holds at once (experiment::shares); and the sizes of a launch from which the hints and c are taken in
+// step (experiment::steps), which nothing in the library changes: the white-box test lowers them, so that its
+// small launches run the in-step kernels.
 struct Variant {
     unsigned kinds = 0;
     unsigned ball_bytes = 128;
     std::size_t device_items = 0;
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    std::size_t hints_from = experiment::HINTS_IN_STEP_FROM, ball_from = experiment::BALL_IN_STEP_FROM;
+#endif
 };
 
 template <class P>
@@ -1485,7 +1492,7 @@ std::size_t sign(Queue& q, const Workspace& ws, const Schedule& schedule, std::s
         sign_commit<P>(q, ws, list, spec, key_step, slots);
         probe("w = A y");
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-        if ((experiment::steps(variant.kinds, slots) & STEP_BALL) != 0)
+        if ((experiment::steps(variant.kinds, slots, variant.hints_from, variant.ball_from) & STEP_BALL) != 0)
             sign_challenge<P, true>(q, ws, list, spec, slots, variant.ball_bytes);
         else
 #endif
@@ -1519,12 +1526,12 @@ void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Messag
     using S = Sizes<P>;
     const std::size_t keys = key_step ? n : 1;
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    const unsigned in_step = experiment::steps(variant.kinds, n);
+    const unsigned in_step = experiment::steps(variant.kinds, n, variant.hints_from, variant.ball_from);
     // The hints share the first launch only if they are unpacked in step, or in a launch too small for that:
     // in work-items of their own the scheme's loops took a warp longer than tr, and Verify of 32 to 2048
     // signatures then ran at 0.83 to 0.99 of the library's rate
     const bool shared = (variant.kinds & experiment::TOGETHER) != 0 && experiment::shares(n, variant.device_items) &&
-                        ((in_step & STEP_HINTS) != 0 || n < experiment::HINTS_IN_STEP_FROM);
+                        ((in_step & STEP_HINTS) != 0 || n < variant.hints_from);
     if (shared || in_step != 0) {
         const auto with = [&]<unsigned InStep>(std::integral_constant<unsigned, InStep>) {
             experiment::verify<P, Message, InStep>(q, ws, sig, msgs, mu, pk, key_step, status, n, shared,

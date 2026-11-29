@@ -1235,7 +1235,7 @@ void verify_ht_team(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig
     const unsigned team = std::min({work_items, len, group_most});
     const unsigned per_group = teams_per_group(team, group_most);
     const std::size_t group = std::size_t{per_group} * team, groups = (n + per_group - 1) / per_group;
-    q.parallel_for(sycl::nd_range<1>(groups * group, group), [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
+    openpqc::gpu::launch_kernel(q, groups * group, group, [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
         const auto local = static_cast<unsigned>(it.get_local_id(0));
         const unsigned g = local / per_group;   // this work-item in its team: the first work-items lead the group
         const std::size_t slot = it.get_group(0) * per_group + local % per_group;

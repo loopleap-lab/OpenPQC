@@ -657,7 +657,14 @@ fails; point `TMPDIR` at a disk then.
   the test broken in several ways, among them one pair left out beside a good pair of its launch, in the first and in
   a middle launch (must give -6 with every key and the workspace zero). `_nopct` tests the backend as the library
   builds it: in ordinary SYCL builds without the two, in FIPS builds with `OPENPQC_FIPS140_3` alone, which must turn
-  both on (the test fails otherwise and runs the self-test and KeyGen cases on that backend). `_sticky` runs with a
+  both on (the test fails otherwise and runs the self-test and KeyGen cases on that backend). In a build with
+  Verify's variants (`OPENPQC_PERF_EXPERIMENTS`; [Experiments](#experiments)) both compile the backend with them and
+  run the verification cases on each of the four (the library's launches and the three variants): a variant with
+  Verify's own launch size holds 40 to 120 signatures of these two sets in a launch of a context of max_batch 2, and
+  its cases verify two such launches and one signature more, the oracle's five in turn, so that a launch can be left
+  out or thrown between others; with create's self-test they also check that it launched every kernel that KeyGen,
+  signing and verification then launch on the library's launches (the self-test does not verify on the variants).
+  `_sticky` runs with a
   real CUDA illegal-address fault in a process of its own (skipped without an NVIDIA device).
 
 `tests/gpu/test_slhdsa_sycl` checks every SYCL device against the CPU library, which computes every expected value
@@ -742,6 +749,10 @@ three versions of the test, and 7 of 8 further hardening mutants passed it (no w
 0, the lock taken out of verification or KeyGen); the wipe and the fail-closed paths are checked by
 `slhdsa_sycl_faults`, which reads the workspace and the status back, and the coin draw by the coin checks above (a
 mutant of the coin draw fails them), but the other hardening mutants have not been run against the current tests.
+Two mutants of the variants of Verify (a scratch copy of the backend in a build with them, RTX 2080 SUPER,
+DPC++) both fail `slhdsa_sycl_faults`: the wipe of one of Verify's own sections left out (the control of both
+variants with their own launch size: the workspace is not zero), and a variant's launch loop that returns 0 on a
+context that has failed (the throw case: 18 checks, the first launch's verdicts left in status).
 
 ## Performance
 
@@ -1050,8 +1061,9 @@ card and on its OpenMP host device. With DPC++, for SHA2-128f and SHA2-128s, ker
 GPU API's default `max_batch`: one signature in 1.40 ms and 0.54 ms (the library: 10.1 ms and 3.04 ms), 232 k and
 655 k per second at 512 signatures (13.4 k and 5.3 k), and 529 k per second at 12,000 SHA2-128f and 1.57 M at
 32,768 SHA2-128s signatures. The team sizes are fitted to that card. The copies are not overlapped by the
-library, KeyGen's pair-wise consistency test keeps the library's Verify, and no fault-injection test runs on the
-variants.
+library, and KeyGen's pair-wise consistency test keeps the library's Verify. `slhdsa_sycl_faults` runs its
+verification cases on every variant, with a call of three of Verify's own launches where a variant has them;
+create's self-test, where a build has it, does not verify on the variants.
 
 ## Limits
 

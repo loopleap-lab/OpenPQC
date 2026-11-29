@@ -770,7 +770,7 @@ constexpr std::size_t whole_groups(std::size_t n) { return (n + HASH_GROUP - 1) 
 template <class F1, class F2>
 void for_each_item_2(sycl::queue& q, std::size_t n1, F1 f1, std::size_t n2, F2 f2) {
     const std::size_t g1 = whole_groups(n1), g2 = whole_groups(n2);
-    q.parallel_for(sycl::nd_range<1>(g1 + g2, HASH_GROUP), [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
+    openpqc::gpu::launch_kernel(q, g1 + g2, HASH_GROUP, [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
         const std::size_t i = it.get_global_id(0);
         if (i < g1) {
             if (i < n1) f1(i);
@@ -787,7 +787,7 @@ void for_each_team_and_items(sycl::queue& q, std::size_t n, std::size_t local_wo
                              std::size_t n2, F2 f2, std::size_t n3, F3 f3) {
     const std::size_t g0 = (n + TEAMS - 1) / TEAMS * (TEAMS * TEAM), g1 = whole_groups(n1), g2 = whole_groups(n2),
                       g3 = whole_groups(n3);
-    q.submit([&](sycl::handler& h) {
+    openpqc::gpu::launch_command_group(q, [&](sycl::handler& h) {
         sycl::local_accessor<std::uint16_t, 1> local(sycl::range<1>(TEAMS * local_words), h);
         h.parallel_for(sycl::nd_range<1>(g0 + g1 + g2 + g3, HASH_GROUP), [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
             const std::size_t i = it.get_global_id(0);
