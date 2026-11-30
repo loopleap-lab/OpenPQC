@@ -87,7 +87,7 @@ optional library  discard_failed_pairs<P>
 variant  expand_a_work<P> & expand_s_work<P>  <=  expand_a_work<P> + expand_s_work<P>
 variant  expand_a_work<P> & sign_prepare_work<P, M> & sign_setup_work<P>  <=  expand_a_work<P> + sign_prepare_work<P, M> + sign_setup_work<P>
 
-# IN_STEP in Sign: SampleInBall in the same passes for every challenge (mldsa_sycl_in_step.hpp), on H(c~), where
+# IN_STEP in Sign: SampleInBall in the same passes for every challenge (ML/DSA/sycl/in_step.hpp), on H(c~), where
 # the library's kernel runs the scheme's function, whose loops H(c~) decides too. What the passes may add are
 # branches on H(c~): those that test the count of positions taken against 256 (alone after the passes, when a
 # c~ needs the scheme's function after all; within the passes where a compiler does not make the choice of a

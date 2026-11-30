@@ -159,7 +159,7 @@ OPQC_KERNEL_INLINE inline Concat<Word, XBytes, YBytes, X, Y> concat(X x, Y y) {
 // a message is not: in sha2_fixed it runs over the blocks before the one that holds the padding (none
 // for messages shorter than a block), in sha2_absorb_and_pad over all blocks. There, word(i) is called
 // with a run-time i, so it should read memory (the workspace, local memory, a device buffer), not index
-// an array of registers (as message_representative in ML/DSA/sycl/mldsa_sycl.cpp does for the SHAKE
+// an array of registers (as message_representative in ML/DSA/sycl/crypto_functions.hpp does for the SHAKE
 // helpers).
 
 // H <- H(i) from H(i-1) and the block word(0), ..., word(15)

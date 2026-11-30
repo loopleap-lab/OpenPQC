@@ -41,7 +41,7 @@
 //                    the CPU's signatures (sign_derand, sign_mu_derand), or valid ones (sign); one
 //                    key for all (sign_one_key_derand, sign_one_key) under a malformed key
 // Each batch runs once in one launch and once in chunks with a ragged last chunk. Also:
-//   self-test:       the answers of the self-test of create (ML/DSA/sycl/mldsa_sycl_self_test.hpp)
+//   self-test:       the answers of the self-test of create (ML/DSA/sycl/self_test.hpp)
 //                    are the CPU library's. The library's create runs that self-test in FIPS 140-3
 //                    mode only (and in a build that gives every object the developer definition
 //                    OPENPQC_MLDSA_SYCL_CREATE_SELF_TEST); otherwise the test says by name that it
@@ -86,7 +86,7 @@
 #include "openpqc/testing.h"
 #include "ML/DSA/scheme/encoding.hpp"
 #include "ML/DSA/scheme/mldsa_internal.hpp"
-#include "ML/DSA/sycl/mldsa_sycl_self_test.hpp"
+#include "ML/DSA/sycl/self_test.hpp"
 #include "ML/DSA/sycl/openpqc_mldsa_sycl.h"
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
 #include "test_experiment.hpp"
@@ -757,7 +757,7 @@ std::size_t test_bad_keys(int device, const CpuApi& api) {
     return bad_gpu;
 }
 
-// The self-test's answers, computed by the CPU library from the inputs of mldsa_sycl_self_test.hpp
+// The self-test's answers, computed by the CPU library from the inputs of ML/DSA/sycl/self_test.hpp
 // (openpqc_mldsa_sycl.h, Self-test): the SHA3-256 hashes of pk, sk and the deterministic signature;
 // also whether the CPU library verifies the signature and rejects the tampered copy
 struct SelfTestAnswers {
@@ -791,7 +791,7 @@ void print_hash(const char* name, const std::array<std::uint8_t, 32>& h, bool la
     std::printf("}%s\n", last ? "" : ",");
 }
 
-// "self-test-values": the answers in the form of mldsa_sycl_self_test.hpp
+// "self-test-values": the answers in the form of ML/DSA/sycl/self_test.hpp
 int print_self_test_values() {
     for (const CpuApi& api : apis) {
         const SelfTestAnswers a = self_test_answers(api);
@@ -818,7 +818,7 @@ void check_self_test_values() {
         }
         CHECK(found);
     }
-    std::printf("self-test answers (ML/DSA/sycl/mldsa_sycl_self_test.hpp): %s; %s\n",
+    std::printf("self-test answers (ML/DSA/sycl/self_test.hpp): %s; %s\n",
                 failures ? "NOT the CPU library's" : "the CPU library's",
                 LIBRARY_SELF_TEST ? "this build's create runs the self-test"
                                   : "not applicable to this build's library: an ordinary build's create runs no "

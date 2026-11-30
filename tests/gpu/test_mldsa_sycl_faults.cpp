@@ -340,7 +340,7 @@ constexpr std::size_t PK = OPENPQC_MLDSA44_PUBLICKEYBYTES, SK = OPENPQC_MLDSA44_
 constexpr std::int32_t INVALID = OPENPQC_ERR_INVALID_SIGNATURE;
 constexpr std::int32_t UNTOUCHED = 0x5A5A5A5A;   // a host buffer that no copy reached
 // The kernel launches per chunk of the variant that the cases run on (on_variant sets them): the library's, here,
-// or those of a variant of the backend (mldsa_sycl.cpp, experiment; a build with OPENPQC_PERF_EXPERIMENTS). With
+// or those of a variant of the backend (ML/DSA/sycl/experiments.hpp; a build with OPENPQC_PERF_EXPERIMENTS). With
 // shared launches, in chunks as small as these: KeyGen has expand_a with expand_s; verification hash_pk with
 // expand_a and the hints and c, then verify_arith with mu; signing sign_prepare with expand_a and sign_setup. The
 // in-step kernels take the place of the scheme's in the same launches. hash_pk is KeyGen's last launch, and a
@@ -1211,7 +1211,7 @@ void self_test(int device) {
 }
 
 // The cases run on one variant of the backend's kernels at a time: 0, the library's, and in a build with
-// OPENPQC_PERF_EXPERIMENTS also 1 to 3 (mldsa_sycl.cpp, experiment) and IN_STEP_ALL. on_variant makes `variant` the
+// OPENPQC_PERF_EXPERIMENTS also 1 to 3 (ML/DSA/sycl/experiments.hpp) and IN_STEP_ALL. on_variant makes `variant` the
 // one that every Fixture gives its context, and sets the launches per chunk to those of the variant as a context of
 // the device takes it (a device that is no GPU keeps the library's kernels). Returns whether such a context shares
 // launches (1), keeps the library's launches (0), or -1 if none could be made.
@@ -1379,7 +1379,7 @@ int layout() {
 }
 
 // "answers present|absent <file>...": whether the files hold the 9 answers of the self-test of create
-// (mldsa_sycl_self_test.hpp: three per level), with the expectation that the caller gives (test gpu_self_test:
+// (ML/DSA/sycl/self_test.hpp: three per level), with the expectation that the caller gives (test gpu_self_test:
 // "present" in FIPS 140-3 mode, and in a build that gives every object OPENPQC_MLDSA_SYCL_CREATE_SELF_TEST;
 // "absent" otherwise). Only the build that compiles the self-test has the answers to look for.
 int answers(int argc, char** argv) {

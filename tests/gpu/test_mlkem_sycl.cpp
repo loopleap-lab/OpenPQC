@@ -34,7 +34,7 @@
 //                   to. Without the context's lock the stages of the two threads' calls interleave over the one
 //                   workspace on the in-order queue, and these checks fail.
 // Without a device: the known answers of the self-test that create runs in FIPS 140-3 mode
-// (ML/KEM/sycl/mlkem_sycl_self_test.hpp) must be the CPU library's. The library of an ordinary build runs no
+// (ML/KEM/sycl/self_test.hpp) must be the CPU library's. The library of an ordinary build runs no
 // self-test at create (only a build that gives every object the developer definition
 // OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST does): the test then says so by name, checks the answers all the same (the
 // white-box test test_mlkem_sycl_faults_pct runs the self-test with them), and expects nothing of create's
@@ -43,7 +43,7 @@
 // Usage: test_mlkem_sycl [operations per batch, default 1000] [device index, default all]
 //        test_mlkem_sycl threads [rounds, default 40] [device index, default all]   (the thread test alone)
 //        test_mlkem_sycl self-test-values   (prints the self-test's answers, computed by the CPU library, in the
-//                                            form of mlkem_sycl_self_test.hpp)
+//                                            form of ML/KEM/sycl/self_test.hpp)
 // Exit code 0 if every check passed, 1 otherwise, 77 (CTest: skipped) if there is no SYCL device.
 #include <atomic>
 #include <cstdint>
@@ -59,7 +59,7 @@
 #include "Core/opqc_sha3.h"
 #include "ML/KEM/openpqc_mlkem.h"
 #include "openpqc/testing.h"
-#include "ML/KEM/sycl/mlkem_sycl_self_test.hpp"
+#include "ML/KEM/sycl/self_test.hpp"
 #include "ML/KEM/sycl/openpqc_mlkem_sycl.h"
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
 #include "test_experiment.hpp"
@@ -762,7 +762,7 @@ std::size_t test_threads(int device, std::size_t rounds) {
     return total;
 }
 
-// The known answers of the self-test (mlkem_sycl_self_test.hpp) computed again by the CPU library; with
+// The known answers of the self-test (ML/KEM/sycl/self_test.hpp) computed again by the CPU library; with
 // `print`, printed in the form of that header. Returns the number of answers that differ.
 std::size_t self_test_values(bool print) {
     namespace st = openpqc::mlkem::gpu::self_test;
@@ -820,7 +820,7 @@ int main(int argc, char** argv) {
     const std::size_t bad_values = self_test_values(values);
     if (values) return bad_values == 0 ? 0 : 1;
     CHECK(bad_values == 0);   // the self-test's answers are the CPU library's
-    std::printf("self-test of create: the answers (mlkem_sycl_self_test.hpp) %s the CPU library's; %s\n",
+    std::printf("self-test of create: the answers (ML/KEM/sycl/self_test.hpp) %s the CPU library's; %s\n",
                 bad_values == 0 ? "equal" : "DIFFER FROM",
                 LIBRARY_SELF_TEST ? "this build's create runs the self-test"
                                   : "not applicable to this build's library: an ordinary build's create runs no "

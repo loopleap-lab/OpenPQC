@@ -66,7 +66,7 @@ if(OPENPQC_HAVE_SYCL)
                           DEFINITIONS ${_openpqc_mldsa_sycl_definitions})
     add_library(openpqc::mldsa_sycl ALIAS openpqc_mldsa_sycl)
     target_link_libraries(openpqc_mldsa_sycl PUBLIC openpqc_core openpqc_core_sycl)
-    # KeyGen with the pair-wise consistency test of FIPS 140-3 (sycl/mldsa_sycl.cpp) in FIPS 140-3 mode only, as for
+    # KeyGen with the pair-wise consistency test of FIPS 140-3 (sycl/pct.hpp) in FIPS 140-3 mode only, as for
     # the CPU library (top-level CMakeLists.txt): on the backend's objects, which the libraries openpqc_sycl and
     # openpqc_sycl_testing and the static openpqc_mldsa_sycl are made of (test gpu_layout, tests/gpu). The backend
     # also turns the test on from OPENPQC_FIPS140_3 itself, which every object of the mode gets; no library of the

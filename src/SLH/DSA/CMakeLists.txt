@@ -23,7 +23,7 @@
 # FIPS 140-3 mode, and only it, builds the library that way (top-level CMakeLists.txt),
 # and the tests also compile it that way into object libraries of their own, as for
 # ML-KEM and ML-DSA. The GPU backend turns its own test on from OPENPQC_FIPS140_3,
-# which every object of the mode gets (sycl/slhdsa_sycl.cpp).
+# which every object of the mode gets (sycl/workspace.hpp, KEYGEN_PCT).
 
 add_library(openpqc_slhdsa_objects OBJECT slhdsa.cpp)
 target_include_directories(openpqc_slhdsa_objects PUBLIC

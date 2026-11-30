@@ -21,8 +21,12 @@ on its own, and the comments cite FIPS 203 section, algorithm and line numbers.
 | [`openpqc_mlkem.h`](openpqc_mlkem.h), [`mlkem.cpp`](mlkem.cpp) | C API | The functions applications call, for the three parameter sets, and their implementation, in the library `openpqc` |
 | [`mlkem.hpp`](mlkem.hpp) | C++ API | `openpqc::ML_KEM_768`, ...: a header-only C++ API over the C API, with the sizes in the types |
 | [`mlkem_testing.cpp`](mlkem_testing.cpp) | testing interface | Encaps with m given (`openpqc/testing.h`, §3.3), in `OpenPQC::testing` and never in `openpqc` |
-| [`sycl/openpqc_mlkem_sycl.h`](sycl/openpqc_mlkem_sycl.h), [`sycl/mlkem_sycl.cpp`](sycl/mlkem_sycl.cpp) | GPU backend, SYCL 2020 | Batched ML-KEM on SYCL devices, from the same math core, under the GPU API (`openpqc/sycl.h`); the header is internal |
-| [`sycl/mlkem_sycl_self_test.hpp`](sycl/mlkem_sycl_self_test.hpp) | GPU backend, SYCL 2020 | The inputs and known answers of the self-test that creating a context runs in FIPS 140-3 mode (or with `OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST`) |
+| [`sycl/openpqc_mlkem_sycl.h`](sycl/openpqc_mlkem_sycl.h), [`sycl/mlkem_sycl.cpp`](sycl/mlkem_sycl.cpp) | GPU backend, SYCL 2020 | Batched ML-KEM on SYCL devices, from the same math core, under the GPU API (`openpqc/sycl.h`): the internal header, and the translation unit with the host side and the C API |
+| [`sycl/mlkem_internal.hpp`](sycl/mlkem_internal.hpp) | GPU backend, SYCL 2020 | Algorithms 16 to 18 as sequences of stages: where to start reading the device code |
+| [`sycl/kpke.hpp`](sycl/kpke.hpp), [`sycl/polynomials.hpp`](sycl/polynomials.hpp) | GPU backend, SYCL 2020 | The stages of K-PKE (Algorithms 13 to 15), and the arithmetic of Algorithms 8 to 11 shared out over a team of work-items |
+| [`sycl/workspace.hpp`](sycl/workspace.hpp), [`sycl/pct.hpp`](sycl/pct.hpp) | GPU backend, SYCL 2020 | The device workspace, its secret sections and the shape of the launches; KeyGen's pair-wise consistency test |
+| [`sycl/experiments.hpp`](sycl/experiments.hpp) | GPU backend, SYCL 2020 | The launch variants of builds with `OPENPQC_PERF_EXPERIMENTS` |
+| [`sycl/self_test.hpp`](sycl/self_test.hpp) | GPU backend, SYCL 2020 | The inputs and known answers of the self-test that creating a context runs in FIPS 140-3 mode (or with `OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST`) |
 | [`CMakeLists.txt`](CMakeLists.txt) | build | The targets: the objects of `openpqc`, the testing interfaces, the libraries of the tests and the GPU backend ([Build](#build)) |
 | [`params.hpp`](params.hpp) | learning port, C++20 | `KYBER_N` and `KYBER_Q` |
 | [`reduce.hpp`](reduce.hpp), [`reduce.cpp`](reduce.cpp) | learning port, C++20 | Montgomery and Barrett reduction, q = 3329 |
@@ -331,6 +335,12 @@ application, and the library cannot enforce it:
 
 ## GPU backend (`sycl/`)
 
+**Reading the device code.** The backend is one translation unit, `sycl/mlkem_sycl.cpp`, which holds the host
+side and the C API and includes the device code in parts named after the scheme layer's files. Start with
+`sycl/mlkem_internal.hpp`: Algorithms 16 to 18, each as the sequence of its stages with the standard's step beside
+every launch. The stages of K-PKE are in `sycl/kpke.hpp`, the arithmetic of a team of work-items in
+`sycl/polynomials.hpp`, and what waits in device memory, with what is secret, in `sycl/workspace.hpp`.
+
 Applications reach the backend through the GPU API, `openpqc/sycl.h` (library `OpenPQC::sycl`; examples in
 [docs/GPU_ACCELERATION.md §4.2](../../../docs/GPU_ACCELERATION.md#42-api)): a context created for
 `OPENPQC_ML_KEM_512`, `_768` or `_1024` runs n operations per call on a SYCL device, with buffers in USM memory of the
@@ -427,7 +437,7 @@ the whole contract; in short:
 - **Self-test.** In FIPS 140-3 mode, or with the developer definition `OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST`,
   `openpqc_gpu_create` (in the backend, `opqc_sycl_mlkem_create`) runs a KeyGen, an Encaps and the Decaps of a valid
   and of a tampered ciphertext of fixed inputs on the device and compares them with the CPU library's results
-  (`sycl/mlkem_sycl_self_test.hpp`); a device that computes a wrong result gets no context. An ordinary build runs
+  (`sycl/self_test.hpp`); a device that computes a wrong result gets no context. An ordinary build runs
   none, and holds neither the self-test's code nor its answers, so it has no known-answer check of the device, and
   only the project's tests compare the device's results with the CPU library's. The developer definition is a compile
   definition for the project's tests, not a CMake option, and no target of the libraries gives it: the white-box test
