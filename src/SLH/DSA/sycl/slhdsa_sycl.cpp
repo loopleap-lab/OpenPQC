@@ -35,9 +35,6 @@
 
 #include <algorithm>
 #include <array>
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-#include <atomic>
-#endif
 #include <climits>
 #include <cstddef>
 #include <cstdint>
@@ -45,8 +42,10 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "Core/opqc_platform.h"
@@ -118,6 +117,23 @@ namespace {
 
 using openpqc::gpu::guarded;
 using openpqc::gpu::Lock;
+
+// Verify's variants on a new context (experiments.hpp, in a build with OPENPQC_PERF_EXPERIMENTS): the variant
+// that its calls start with, and what the teams of VERIFY_TEAM may take of the device, which is taken as full
+// with 1024 work-items per compute unit (an NVIDIA GPU's streaming multiprocessors: 32 warps on each). Where a
+// verification call then takes the variant is verify_on_variant, below. Nothing in an ordinary build.
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+void adopt_variants(opqc_sycl_slhdsa* ctx, const sycl::device& dev) {
+    ctx->experiment = gpu::experiment::initial_experiment.load();
+    ctx->verify_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
+    const std::size_t group = std::min<std::size_t>(dev.get_info<sycl::info::device::max_work_group_size>(),
+                                                    dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
+    ctx->device_group = static_cast<unsigned>(std::clamp<std::size_t>(group, 1, gpu::experiment::VERIFY_GROUP));
+    ctx->verify_group = ctx->device_group;
+}
+#else
+inline void adopt_variants(opqc_sycl_slhdsa*, const sycl::device&) {}
+#endif
 
 // f(P{}) for the parameter set with the C API id `id` if this build contains it; false otherwise
 template <class F>
@@ -349,16 +365,7 @@ int create_context(opqc_sycl_slhdsa** out, int param_set, std::size_t max_batch,
                             at(gpu::DIGITS),  at(gpu::ENDS),  at(gpu::SCRATCH), at(gpu::NODES),
                             reinterpret_cast<std::uint64_t*>(at(gpu::OFFSETS)), at(gpu::PCT_SIG),
                             reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)), head};
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-        // before the self-test, which then verifies on the variant; the device is taken as full with 1024
-        // work-items per compute unit (an NVIDIA GPU's streaming multiprocessors: 32 warps on each)
-        ctx->experiment = gpu::experiment::initial_experiment.load();
-        ctx->verify_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
-        const std::size_t group = std::min<std::size_t>(dev.get_info<sycl::info::device::max_work_group_size>(),
-                                                        dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
-        ctx->device_group = static_cast<unsigned>(std::clamp<std::size_t>(group, 1, gpu::experiment::VERIFY_GROUP));
-        ctx->verify_group = ctx->device_group;
-#endif
+        adopt_variants(ctx.get(), dev);   // before the self-test, which then verifies on the variant too
 #if OPQC_SLHDSA_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
         if (rc != 0) return rc;
@@ -607,6 +614,19 @@ int verify_variant(opqc_sycl_slhdsa* ctx, const std::uint8_t* sig, const CallMes
     });
     return ctx->check();
 }
+
+// The launches of a verification call: the result of the call on the context's variant (verify_variant), or
+// nothing for a context that verifies on the library's launches, as every context of an ordinary build does
+template <class... A>
+std::optional<int> verify_on_variant(opqc_sycl_slhdsa* ctx, A&&... a) {
+    if (ctx->experiment == 0) return std::nullopt;
+    return verify_variant(ctx, std::forward<A>(a)...);
+}
+#else
+template <class... A>
+constexpr std::optional<int> verify_on_variant(A&&...) {
+    return std::nullopt;
+}
 #endif // OPENPQC_SLHDSA_SYCL_EXPERIMENTS
 
 // Fail closed (openpqc_slhdsa_sycl.h, Status): queues the fill of the n results of a verification call with
@@ -649,12 +669,11 @@ int verify_any(opqc_sycl_slhdsa* ctx, const std::uint8_t* sig, const CallMessage
                      : -1;
     if (rc == 0) rc = fail_closed(ctx, status, n, false);
     if (rc == 0) rc = put_context(ctx, m, info);
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-    if (rc == 0 && ctx->experiment != 0) {
-        rc = verify_variant(ctx, sig, m, info, pk, one_key, status, n);
-    } else
-#endif
-    if (rc == 0) {
+    const std::optional<int> on_variant =
+            rc == 0 ? verify_on_variant(ctx, sig, m, info, pk, one_key, status, n) : std::nullopt;
+    if (on_variant) {
+        rc = *on_variant;
+    } else if (rc == 0) {
         rc = chunked(ctx, gpu::Kind::verify, n, [&](auto p, std::size_t off, std::size_t count) {
             using P = decltype(p);
             using S = Sizes<P>;

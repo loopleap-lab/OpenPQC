@@ -37,9 +37,6 @@
 
 #include <algorithm>
 #include <array>
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-#include <atomic>
-#endif
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -67,14 +64,12 @@
 #include "ML/DSA/scheme/encoding.hpp"
 #include "ML/DSA/scheme/mldsa_internal.hpp"
 #include "ML/DSA/scheme/parameter_sets.hpp"
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-#include "ML/DSA/sycl/in_step.hpp"
-#endif
 #if OPQC_MLDSA_SYCL_SELF_TEST
 #include "ML/DSA/sycl/self_test.hpp"
 #endif
 
-// The device code, in reading order: each part includes the ones it builds on
+// The device code, in reading order: each part includes the ones it builds on. In a build with
+// OPENPQC_PERF_EXPERIMENTS, sampling.hpp includes in_step.hpp and mldsa_internal.hpp includes experiments.hpp.
 #include "ML/DSA/sycl/workspace.hpp"
 #include "ML/DSA/sycl/polynomials.hpp"
 #include "ML/DSA/sycl/crypto_functions.hpp"
@@ -82,9 +77,6 @@
 #include "ML/DSA/sycl/keygen.hpp"
 #include "ML/DSA/sycl/sign.hpp"
 #include "ML/DSA/sycl/verify.hpp"
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-#include "ML/DSA/sycl/experiments.hpp"
-#endif
 #include "ML/DSA/sycl/mldsa_internal.hpp"
 #include "ML/DSA/sycl/pct.hpp"
 
@@ -127,19 +119,29 @@ namespace {
 using openpqc::gpu::guarded;
 using openpqc::gpu::Lock;
 
-// The variant of the context's calls: the library's kernels in a build without the variants
-inline gpu::Variant variant_of([[maybe_unused]] const opqc_sycl_mldsa* ctx) {
+// The launches of a call: the one place that says which kernels a call of the context launches. The operations
+// of mldsa_internal.hpp take a Variant: the library's kernels ({}), or, in a build with OPENPQC_PERF_EXPERIMENTS
+// and on a context that has been given one, a launch variant of experiments.hpp. Every call passes
+// variant_of(ctx); create takes the variants of its device (adopt_variants).
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    return ctx->experiment;
-#else
-    return {};
-#endif
-}
+// The variant of the context's calls
+inline gpu::Variant variant_of(const opqc_sycl_mldsa* ctx) { return ctx->experiment; }
 
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
 // The variant that the context's calls run from now on: what `kinds` has of the variants that the context's
 // device takes (experiment::taken_on: a GPU takes them, no other device)
 void set_variant(opqc_sycl_mldsa* ctx, unsigned kinds) { ctx->experiment.kinds = kinds & ctx->takes; }
+
+// The variants that the new context's device takes, the work-items that fill the device (1024 per compute unit:
+// experiment::shares), and the variant that the context's calls start with
+void adopt_variants(opqc_sycl_mldsa* ctx, const sycl::device& dev) {
+    ctx->takes = gpu::experiment::taken_on(dev.is_gpu() || gpu::experiment::any_device.load());
+    ctx->experiment.device_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
+    set_variant(ctx, gpu::experiment::initial_experiment.load());
+}
+#else
+// The variant of the context's calls: the library's kernels in a build without the variants
+inline gpu::Variant variant_of(const opqc_sycl_mldsa*) { return {}; }
+inline void adopt_variants(opqc_sycl_mldsa*, const sycl::device&) {}
 #endif
 
 // Zeroizes the given secret sections of the first `ops` operations and `slots` slots; the
@@ -625,11 +627,7 @@ int create_context(opqc_sycl_mldsa** out, int level, std::size_t max_batch, int 
                             words(gpu::BAD_KEY),
                             at(gpu::PCT_ZERO),    at(gpu::PCT_SIG),  reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)),
                             extra,                reinterpret_cast<std::uint32_t*>(extra + 256)};
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-        ctx->takes = gpu::experiment::taken_on(dev.is_gpu() || gpu::experiment::any_device.load());
-        ctx->experiment.device_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
-        set_variant(ctx.get(), gpu::experiment::initial_experiment.load());   // before the self-test
-#endif
+        adopt_variants(ctx.get(), dev);   // before the self-test
 #if OPQC_MLDSA_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
         if (rc != 0) return rc;

@@ -46,9 +46,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-#include <atomic>
-#endif
 
 #include "Core/opqc_platform.h"
 #include "Core/opqc_sha3.h"
@@ -127,10 +124,84 @@ using openpqc::mlkem::gpu::DECAPS_SECRETS;
 using openpqc::mlkem::gpu::ENCAPS_SECRETS;
 using openpqc::mlkem::gpu::KEYGEN_SECRETS;
 
+// The launches of a call: the one place that says which kernels a call of the context launches. The library's
+// (mlkem_internal.hpp, pct.hpp), or, in a build with OPENPQC_PERF_EXPERIMENTS and on a context that has been
+// given one, those of a launch variant (experiments.hpp). The three operations and the pair-wise consistency
+// test go through launch_*; create takes the variants of its device (adopt_variants), and its self-test runs on
+// every set of launches that a call of the context can use (on_each_launch_set).
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
 // The launch variant that the context's calls run from now on: what `variant` has of the variants that the
 // context's device takes (experiment::taken_on: SIDE_BY_SIDE on a GPU only)
 void set_variant(opqc_sycl_mlkem* ctx, unsigned variant) { ctx->experiment = variant & ctx->takes; }
+
+template <class P, class... A>
+void launch_keygen(opqc_sycl_mlkem* ctx, A... a) {
+    if (ctx->experiment != 0) gpu::experiment::keygen<P>(ctx->queue, ctx->ws, a..., ctx->experiment);
+    else gpu::keygen<P>(ctx->queue, ctx->ws, a...);
+}
+template <class P, class... A>
+void launch_encaps(opqc_sycl_mlkem* ctx, A... a) {
+    if (ctx->experiment != 0) gpu::experiment::encaps<P>(ctx->queue, ctx->ws, a..., ctx->experiment);
+    else gpu::encaps<P>(ctx->queue, ctx->ws, a...);
+}
+template <class P, class... A>
+void launch_decaps(opqc_sycl_mlkem* ctx, A... a) {
+    if (ctx->experiment != 0) gpu::experiment::decaps<P>(ctx->queue, ctx->ws, a..., ctx->experiment);
+    else gpu::decaps<P>(ctx->queue, ctx->ws, a...);
+}
+template <class P, class... A>
+void launch_keygen_pct(opqc_sycl_mlkem* ctx, A... a) {
+    if (ctx->experiment != 0) gpu::experiment::keygen_pct<P>(ctx->queue, ctx->ws, a..., ctx->experiment);
+    else gpu::keygen_pct<P>(ctx->queue, ctx->ws, a...);
+}
+
+// The variants that the new context's device takes, and the one that its calls start with
+void adopt_variants(opqc_sycl_mlkem* ctx, const sycl::device& dev) {
+    namespace ex = gpu::experiment;
+    ctx->takes = ex::taken_on(dev.is_gpu() || ex::any_device.load());
+    set_variant(ctx, ex::initial_experiment.load());
+}
+
+// f(ctx) on the library's launches, and once more on the sum of the variants that the device takes, whose
+// kernels are those of each variant alone. The context keeps the variant it had. Returns the first result of f
+// that is not 0.
+template <class F>
+int on_each_launch_set(opqc_sycl_mlkem* ctx, F f) {
+    // (given back on every way out: f can throw, as taking the context's lock can)
+    struct Restore {
+        opqc_sycl_mlkem* owner;
+        unsigned variant;
+        ~Restore() { owner->experiment = variant; }
+    } restore{ctx, ctx->experiment};
+    namespace ex = gpu::experiment;
+    set_variant(ctx, 0);
+    int rc = f(ctx);
+    set_variant(ctx, ex::PRF_ONCE | ex::SIDE_BY_SIDE);
+    if (rc == 0 && ctx->experiment != 0) rc = f(ctx);
+    return rc;
+}
+#else
+template <class P, class... A>
+void launch_keygen(opqc_sycl_mlkem* ctx, A... a) {
+    gpu::keygen<P>(ctx->queue, ctx->ws, a...);
+}
+template <class P, class... A>
+void launch_encaps(opqc_sycl_mlkem* ctx, A... a) {
+    gpu::encaps<P>(ctx->queue, ctx->ws, a...);
+}
+template <class P, class... A>
+void launch_decaps(opqc_sycl_mlkem* ctx, A... a) {
+    gpu::decaps<P>(ctx->queue, ctx->ws, a...);
+}
+template <class P, class... A>
+void launch_keygen_pct(opqc_sycl_mlkem* ctx, A... a) {
+    gpu::keygen_pct<P>(ctx->queue, ctx->ws, a...);
+}
+inline void adopt_variants(opqc_sycl_mlkem*, const sycl::device&) {}
+template <class F>
+int on_each_launch_set(opqc_sycl_mlkem* ctx, F f) {
+    return f(ctx);
+}
 #endif
 
 // Zeroizes the given secret workspace sections of the first `ops` operations; the memsets are
@@ -236,14 +307,7 @@ int keygen_chunks(opqc_sycl_mlkem* ctx, std::uint8_t* pk, std::uint8_t* sk, cons
     return chunked(ctx, n, KEYGEN_SECRETS, [&](std::size_t off, std::size_t m) {
         with_level(ctx->level, [&](auto p) {
             using P = decltype(p);
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-            if (ctx->experiment != 0) {
-                gpu::experiment::keygen<P>(ctx->queue, ctx->ws, pk + off * Sizes<P>::ek, sk + off * Sizes<P>::dk,
-                                           coins + off * 64, m, ctx->experiment);
-                return;
-            }
-#endif
-            gpu::keygen<P>(ctx->queue, ctx->ws, pk + off * Sizes<P>::ek, sk + off * Sizes<P>::dk, coins + off * 64, m);
+            launch_keygen<P>(ctx, pk + off * Sizes<P>::ek, sk + off * Sizes<P>::dk, coins + off * 64, m);
         });
     });
 }
@@ -252,15 +316,8 @@ int encaps_chunks(opqc_sycl_mlkem* ctx, std::uint8_t* ct, std::uint8_t* ss, cons
     return chunked(ctx, n, ENCAPS_SECRETS, [&](std::size_t off, std::size_t m) {
         with_level(ctx->level, [&](auto p) {
             using P = decltype(p);
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-            if (ctx->experiment != 0) {
-                gpu::experiment::encaps<P>(ctx->queue, ctx->ws, ct + off * Sizes<P>::ct, ss + off * 32,
-                                           pk + off * Sizes<P>::ek, coins + off * 32, status + off, m, ctx->experiment);
-                return;
-            }
-#endif
-            gpu::encaps<P>(ctx->queue, ctx->ws, ct + off * Sizes<P>::ct, ss + off * 32, pk + off * Sizes<P>::ek,
-                           coins + off * 32, status + off, m);
+            launch_encaps<P>(ctx, ct + off * Sizes<P>::ct, ss + off * 32, pk + off * Sizes<P>::ek, coins + off * 32,
+                             status + off, m);
         });
     });
 }
@@ -269,15 +326,7 @@ int decaps_chunks(opqc_sycl_mlkem* ctx, std::uint8_t* ss, const std::uint8_t* ct
     return chunked(ctx, n, DECAPS_SECRETS, [&](std::size_t off, std::size_t m) {
         with_level(ctx->level, [&](auto p) {
             using P = decltype(p);
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-            if (ctx->experiment != 0) {
-                gpu::experiment::decaps<P>(ctx->queue, ctx->ws, ss + off * 32, ct + off * Sizes<P>::ct,
-                                           sk + off * Sizes<P>::dk, status + off, m, ctx->experiment);
-                return;
-            }
-#endif
-            gpu::decaps<P>(ctx->queue, ctx->ws, ss + off * 32, ct + off * Sizes<P>::ct, sk + off * Sizes<P>::dk,
-                           status + off, m);
+            launch_decaps<P>(ctx, ss + off * 32, ct + off * Sizes<P>::ct, sk + off * Sizes<P>::dk, status + off, m);
         });
     });
 }
@@ -314,17 +363,8 @@ int pct_call(opqc_sycl_mlkem* ctx, const std::uint8_t* pk, const std::uint8_t* s
             const std::uint8_t* dk = sk + (off + o) * s.dk;
             const std::uint8_t* m_chunk = m + o * 32;
             with_level(ctx->level, [&]([[maybe_unused]] auto p) {
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-                if constexpr (gpu::KEYGEN_PCT) {
-                    if (ctx->experiment != 0) {
-                        gpu::experiment::keygen_pct<decltype(p)>(ctx->queue, ctx->ws, ek, dk, m_chunk, c,
-                                                                 ctx->experiment);
-                        return;
-                    }
-                }
-#endif
                 if constexpr (gpu::KEYGEN_PCT)   // no device code of the test in a build without it
-                    gpu::keygen_pct<decltype(p)>(ctx->queue, ctx->ws, ek, dk, m_chunk, c);
+                    launch_keygen_pct<decltype(p)>(ctx, ek, dk, m_chunk, c);
             });
             if (openpqc::gpu::copy(ctx, &passed, ctx->ws.pct_passes, sizeof passed, true) != 0) passed = 0;
             ctx->queue.memset(ctx->ws.pct_passes, 0, sizeof(std::uint32_t));
@@ -496,22 +536,7 @@ int known_answers(opqc_sycl_mlkem* ctx) {
 // are those of each variant alone: a variant chosen later (opqc_sycl_mlkem_set_experiment) then launches nothing
 // that has not passed. The context keeps the variant it had. Returns what known_answers does.
 int self_test(opqc_sycl_mlkem* ctx) {
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-    // (given back on every way out: known_answers can throw, as taking the context's lock can)
-    struct Restore {
-        opqc_sycl_mlkem* owner;
-        unsigned variant;
-        ~Restore() { owner->experiment = variant; }
-    } restore{ctx, ctx->experiment};
-    namespace ex = gpu::experiment;
-    set_variant(ctx, 0);
-    int rc = known_answers(ctx);
-    set_variant(ctx, ex::PRF_ONCE | ex::SIDE_BY_SIDE);
-    if (rc == 0 && ctx->experiment != 0) rc = known_answers(ctx);
-    return rc;
-#else
-    return known_answers(ctx);
-#endif
+    return on_each_launch_set(ctx, known_answers);
 }
 #endif // OPQC_MLKEM_SYCL_SELF_TEST
 
@@ -589,11 +614,7 @@ int create_context(opqc_sycl_mlkem** out, int level, std::size_t max_batch, int 
                             reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)),
                             reinterpret_cast<std::uint32_t*>(extra),
                             reinterpret_cast<std::uint32_t*>(extra) + 1};
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-        namespace ex = gpu::experiment;
-        ctx->takes = ex::taken_on(dev.is_gpu() || ex::any_device.load());
-        set_variant(ctx.get(), ex::initial_experiment.load());   // before the self-test
-#endif
+        adopt_variants(ctx.get(), dev);   // before the self-test
 #if OPQC_MLKEM_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
         if (rc != 0) return rc;
