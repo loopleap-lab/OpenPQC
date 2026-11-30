@@ -24,9 +24,14 @@ section, algorithm and line numbers, and a GPU backend built from the same math 
 | [`openpqc_mldsa.h`](openpqc_mldsa.h), [`mldsa.cpp`](mldsa.cpp) | C API (C, C++20) | The functions applications call, for the three parameter sets, and their contract: results, randomness, private keys, stack |
 | [`mldsa.hpp`](mldsa.hpp) | C++ API (C++20) | A header-only layer over the C API: sizes in the types, secrets as `openpqc::secret<N>` |
 | [`mldsa_testing.cpp`](mldsa_testing.cpp) | testing (C++20) | The testing interfaces of `openpqc/testing.h` (§6), in `OpenPQC::testing` and never in `openpqc` |
-| [`sycl/openpqc_mldsa_sycl.h`](sycl/openpqc_mldsa_sycl.h), [`sycl/mldsa_sycl.cpp`](sycl/mldsa_sycl.cpp) | GPU backend (SYCL 2020) | Batched KeyGen, Sign and Verify on GPUs and other SYCL devices, from the same math core, under the GPU API (`openpqc/sycl.h`); the header is internal |
-| [`sycl/mldsa_sycl_self_test.hpp`](sycl/mldsa_sycl_self_test.hpp) | GPU backend (C++20) | The inputs and known answers of the self-test that the backend's create runs in FIPS 140-3 mode (or with the developer definition) |
-| [`sycl/mldsa_sycl_in_step.hpp`](sycl/mldsa_sycl_in_step.hpp) | GPU backend (C++20) | SampleInBall and HintBitUnpack in the same passes for every input, for a variant of the backend in experiment builds ([Experiments](#experiments)) |
+| [`sycl/openpqc_mldsa_sycl.h`](sycl/openpqc_mldsa_sycl.h), [`sycl/mldsa_sycl.cpp`](sycl/mldsa_sycl.cpp) | GPU backend (SYCL 2020) | Batched ML-DSA on SYCL devices, from the same math core, under the GPU API (`openpqc/sycl.h`): the internal header, and the translation unit with the host side and the C API |
+| [`sycl/mldsa_internal.hpp`](sycl/mldsa_internal.hpp) | GPU backend (SYCL 2020) | Algorithms 6 to 8 as sequences of stages, with the signing loop: where to start reading the device code |
+| [`sycl/keygen.hpp`](sycl/keygen.hpp), [`sycl/sign.hpp`](sycl/sign.hpp), [`sycl/verify.hpp`](sycl/verify.hpp) | GPU backend (SYCL 2020) | The stages of Algorithms 6, 7 and 8 |
+| [`sycl/sampling.hpp`](sycl/sampling.hpp), [`sycl/crypto_functions.hpp`](sycl/crypto_functions.hpp), [`sycl/polynomials.hpp`](sycl/polynomials.hpp) | GPU backend (SYCL 2020) | ExpandA, ExpandS, ExpandMask and SampleInBall as hashing stages; mu and tr; the NTTs of a team of work-items |
+| [`sycl/workspace.hpp`](sycl/workspace.hpp), [`sycl/pct.hpp`](sycl/pct.hpp) | GPU backend (SYCL 2020) | The device workspace, the sections each operation zeroizes, the signing schedule and the shape of the launches; KeyGen's pair-wise consistency test |
+| [`sycl/experiments.hpp`](sycl/experiments.hpp) | GPU backend (SYCL 2020) | The launch variants of builds with `OPENPQC_PERF_EXPERIMENTS` ([Experiments](#experiments)) |
+| [`sycl/self_test.hpp`](sycl/self_test.hpp) | GPU backend (C++20) | The inputs and known answers of the self-test that the backend's create runs in FIPS 140-3 mode (or with the developer definition) |
+| [`sycl/in_step.hpp`](sycl/in_step.hpp) | GPU backend (C++20) | SampleInBall and HintBitUnpack in the same passes for every input, for a variant of the backend in experiment builds ([Experiments](#experiments)) |
 | [`CMakeLists.txt`](CMakeLists.txt) | build | The C API's objects for `openpqc`, the test libraries, the testing interfaces and the GPU backend ([Build](#build)) |
 
 The bit packing that FIPS 203 and FIPS 204 share is in `../math/ml_bitpack.h`; SHAKE, SHA-2, the pre-hash functions
@@ -334,6 +339,13 @@ paragraph "FIPS 140-3 mode"; in short:
 
 ## GPU backend (`sycl/`)
 
+**Reading the device code.** The backend is one translation unit, `sycl/mldsa_sycl.cpp`, which holds the host
+side and the C API and includes the device code in parts named after the scheme layer's files. Start with
+`sycl/mldsa_internal.hpp`: Algorithms 6 to 8, each as the sequence of its stages, and the signing loop. The stages
+are in `sycl/keygen.hpp`, `sycl/sign.hpp` and `sycl/verify.hpp`, the sampling of Section 7.3 in
+`sycl/sampling.hpp`, the NTTs of a team of work-items in `sycl/polynomials.hpp`, and what waits in device memory,
+with what each operation zeroizes, in `sycl/workspace.hpp`.
+
 Applications reach the backend through the GPU API, `openpqc/sycl.h` (library `OpenPQC::sycl`; examples in
 [docs/GPU_ACCELERATION.md §4.2](../../../docs/GPU_ACCELERATION.md#42-api)): a context created for `OPENPQC_ML_DSA_44`,
 `_65` or `_87` runs n operations per call on a SYCL device, with buffers in USM memory of the context and results
@@ -491,7 +503,7 @@ choices below.
 - **Self-test.** In FIPS 140-3 mode, or with the developer definition `OPENPQC_MLDSA_SYCL_CREATE_SELF_TEST`,
   `openpqc_gpu_create` (in the backend, `opqc_sycl_mldsa_create`) runs a KeyGen, a deterministic signature and two
   verifications of fixed inputs on the device and compares them with the CPU library's results
-  (`sycl/mldsa_sycl_self_test.hpp`); a device that computes a wrong result gets no context (`OPENPQC_ERR_SELF_TEST`,
+  (`sycl/self_test.hpp`); a device that computes a wrong result gets no context (`OPENPQC_ERR_SELF_TEST`,
   the backend's `OPQC_SYCL_MLDSA_SELF_TEST_FAIL`). Create then zeroizes the whole workspace, so that a new context
   holds none of the self-test's values (they are public, but lie in sections that hold secrets otherwise). An ordinary
   build runs no self-test at create and holds neither its code nor its answers, so it has no known-answer check of the
@@ -990,7 +1002,7 @@ ExpandA and with the hints and the challenge, then the arithmetic with μ; Sign 
 of the key. Only in calls of up to 16 operations per compute unit of the device: larger calls and several contexts
 lost with shared launches where they were measured. In the second, Verify unpacks the hints, and
 Verify and Sign's rounds sample the challenge, in the same passes for every input and in registers
-(`sycl/mldsa_sycl_in_step.hpp`): the scheme's functions have loops whose lengths depend on the data, which the
+(`sycl/in_step.hpp`): the scheme's functions have loops whose lengths depend on the data, which the
 work-items of a warp leave at different times, and they build their result in device memory a byte or a word at a
 time. The second is taken from 4 signatures (hints) and 48 work-items (challenge) in a launch; below that the
 scheme's functions are faster. Both variants are taken on GPU devices only, of any vendor: a CPU device has no

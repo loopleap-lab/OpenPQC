@@ -196,7 +196,7 @@ struct Montgomery {   // values in (-9q, 9q) after the 8 layers, no reduction of
     }
 };
 
-// The three mappings of the GPU backend (ML/DSA/sycl/mldsa_sycl.cpp): register x of work-item g
+// The three mappings of the GPU backend (ML/DSA/sycl/polynomials.hpp): register x of work-item g
 template <int M>
 unsigned coeff(unsigned g, unsigned x) {
     if constexpr (M == 0) return g + 32 * x;                        // STRIDE32: len 128, 64, 32
