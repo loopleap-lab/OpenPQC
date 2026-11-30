@@ -8,9 +8,7 @@
 //        exp_slhdsa_verify_sycl [set=3] [sizes=64,512,4096] [variants=0,3] [teams=0] [max_batch=0] [lanes=1]
 //                               [passes=2] [trials=5] [cool_to_c=0] [device=-1] [modes=kernel,turn,ordered]
 // variants: the sums that opqc_sycl_slhdsa_set_experiment takes (1 Verify's own launch size, 2 a team of
-// work-items per signature), on any device: the program tells the backend to take them where they were not
-// measured too (opqc_sycl_slhdsa_testing_set_any_device), since measuring them there is what it is for
-// (bench/measure_variants.py). teams: with 2, the work-items per signature; 0: the backend's choice. max_batch:
+// work-items per signature). teams: with 2, the work-items per signature; 0: the backend's choice. max_batch:
 // the contexts' (0: the GPU API's default, 32 for an "s" set, 256 for an "f" set). A lane is a context of its
 // own with its buffers; the modes are those of exp_overlap_sycl.cpp. Prints CSV; a row whose verdicts are not
 // all "valid" is reported and counted. check: see check_set.
@@ -598,7 +596,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "no SYCL device\n");
         return 77;
     }
-    opqc_sycl_slhdsa_testing_set_any_device(1);
     if (argc > 1 && std::string(argv[1]) == "check") {
         const std::string wanted_sets = argc > 2 ? argv[2] : "all";
         const int device = argc > 3 ? std::atoi(argv[3]) : -1;
@@ -650,8 +647,7 @@ int main(int argc, char** argv) {
         check(opqc_sycl_slhdsa_create(&probe, s->id, 1, device), "context creation");
         const std::string name = opqc_sycl_slhdsa_device_name(probe);
         nvidia = name.find("NVIDIA") != std::string::npos;
-        std::fprintf(stderr, "# %s on %s (device class: %s)\n", opqc_sycl_implementation(), name.c_str(),
-                     opqc_sycl_device_class(device));
+        std::fprintf(stderr, "# %s on %s\n", opqc_sycl_implementation(), name.c_str());
         opqc_sycl_slhdsa_destroy(probe);
     }
     std::printf("impl,set,op,mode,variant,team,team_used,max_batch,verify_batch,lanes,rounds,batch,median_s,p10_s,p90_s,"

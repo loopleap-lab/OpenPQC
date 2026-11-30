@@ -1349,22 +1349,15 @@ void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Messag
 // the self-test of create included.
 std::atomic<unsigned> initial_experiment{0};
 
-// The variants that a context takes on a device of class c: those that were measured on a device of that class
-// and kept (bench/measure_variants.py; bench/README.md, Device classes, has the devices, the figures and the
-// calls that a variant makes slower). A class that was not measured takes none: its contexts keep the library's
-// kernels.
-//   nvidia_gpu   both
-//   cpu          none. Stages that share a launch keep a GPU busy that the library's launches leave idle; on a
-//                CPU device they made calls of 512 operations up to 10 % slower. The in-step functions keep
-//                the work-items of a warp together; a CPU device has no warps, and they do more work for every
-//                input: it gave the same bytes with them up to 8 % later, and with both variants Verify of 512
-//                signatures took 1.15 to 1.39 times the library's time
-//   other        none: not measured
-constexpr unsigned measured_on(openpqc::gpu::DeviceClass c) {
-    return c == openpqc::gpu::DeviceClass::nvidia_gpu ? ALL : 0u;
-}
-// Whether the contexts created from now on take every variant on any device: not unless a program that measures
-// the variants, or tests them, has said so (opqc_sycl_mldsa_testing_set_any_device).
+// The variants that a context takes: both on a GPU, whatever its vendor; none on any other device. Stages that
+// share a launch keep a GPU busy that the library's launches leave idle; on the one CPU device measured,
+// AdaptiveCpp's OpenMP host device, they made calls of 512 operations up to 10 % slower. The in-step functions
+// keep the work-items of a warp together; a CPU device has no warps, and they do more work for every input: it
+// gave the same bytes with them up to 8 % later, and with both variants Verify of 512 signatures took 1.15 to
+// 1.39 times the library's time.
+constexpr unsigned taken_on(bool gpu) { return gpu ? ALL : 0u; }
+// Whether the contexts created from now on take the variants on a device that is no GPU too: not unless a
+// program that measures the variants, or tests them, has said so (opqc_sycl_mldsa_testing_set_any_device).
 std::atomic<bool> any_device{false};
 
 } // namespace experiment
@@ -1694,7 +1687,7 @@ struct opqc_sycl_mldsa : openpqc::gpu::Context<gpu::SECTIONS> {
     gpu::SignStats stats;
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
     gpu::Variant experiment;   // the variant the calls run (set_variant): the library's kernels at first
-    unsigned measured = 0;     // the variants that the context's device takes (experiment::measured_on)
+    unsigned takes = 0;        // the variants that the context's device takes (experiment::taken_on)
 #endif
 
     opqc_sycl_mldsa(const sycl::device& dev, int lvl, std::size_t batch, const sycl::context* app)
@@ -1717,8 +1710,8 @@ inline gpu::Variant variant_of([[maybe_unused]] const opqc_sycl_mldsa* ctx) {
 
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
 // The variant that the context's calls run from now on: what `kinds` has of the variants that the context's
-// device takes (experiment::measured_on: those measured on its class of devices)
-void set_variant(opqc_sycl_mldsa* ctx, unsigned kinds) { ctx->experiment.kinds = kinds & ctx->measured; }
+// device takes (experiment::taken_on: a GPU takes them, no other device)
+void set_variant(opqc_sycl_mldsa* ctx, unsigned kinds) { ctx->experiment.kinds = kinds & ctx->takes; }
 #endif
 
 // Zeroizes the given secret sections of the first `ops` operations and `slots` slots; the
@@ -2056,7 +2049,7 @@ int self_test(opqc_sycl_mldsa* ctx) {
                                    {ex::IN_STEP, false, true, true, false, false},    // in step, not shared
                                    {ex::IN_STEP, false, true, false, false, false}};
         for (const Run& run : on_variants) {   // those that the context's device takes (set_variant)
-            if ((run.kinds & ~ctx->measured) == 0) runs.push_back(run);
+            if ((run.kinds & ~ctx->takes) == 0) runs.push_back(run);
         }
     }
 #endif
@@ -2205,9 +2198,7 @@ int create_context(opqc_sycl_mldsa** out, int level, std::size_t max_batch, int 
                             at(gpu::PCT_ZERO),    at(gpu::PCT_SIG),  reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)),
                             extra,                reinterpret_cast<std::uint32_t*>(extra + 256)};
 #if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-        ctx->measured = gpu::experiment::any_device.load()
-                                ? gpu::experiment::ALL
-                                : gpu::experiment::measured_on(openpqc::gpu::device_class(dev));
+        ctx->takes = gpu::experiment::taken_on(dev.is_gpu() || gpu::experiment::any_device.load());
         ctx->experiment.device_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
         set_variant(ctx.get(), gpu::experiment::initial_experiment.load());   // before the self-test
 #endif

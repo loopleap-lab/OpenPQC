@@ -7,12 +7,13 @@
                                    [--sizes 1,64,4096] [--trials N] [--passes N] [--tolerance 0.05]
                                    [--cool-to C]
 
-A context takes a launch variant only on a device of a class on which the variant was measured and found no
-slower than the library's kernels (experiment::measured_on in each backend's source). This script makes that
-measurement on device N of a build tree with OPENPQC_PERF_EXPERIMENTS and the benchmarks (N: the index of
-opqc_sycl_device_name, as the GPU tests print it; default: the default device): it runs the three experiment
-programs, which time every operation on every variant in calls of one size after another, and compares each
-variant's median time with the library's (variant 0) from the same run.
+The backends take their launch variants on every GPU, and the sizes at which the variants change what they
+launch were fitted on one. This script shows what they do on device N of a build tree with
+OPENPQC_PERF_EXPERIMENTS and the benchmarks (N: the index of opqc_sycl_device_name, as the GPU tests print it;
+default: the default device): it runs the three experiment programs, which time every operation on every variant
+in calls of one size after another, on any device (on one that is no GPU too, where a context of the library
+keeps the library's kernels for some variants), and compares each variant's median time with the library's
+(variant 0) from the same run.
 
 It writes the programs' CSV files and summary.md to DIR (default: variants-<device>-<implementation>), and
 prints the summary: for every size the time of each variant as a multiple of the library's, and for every
@@ -149,7 +150,6 @@ def main():
             device = told
             if out is None:      # named after the device and the SYCL implementation, which the program tells
                 implementation, _, name = device.partition(" on ")
-                name = name.split(" (device class")[0]
                 out = "variants-%s-%s" % (re.sub(r"[^A-Za-z0-9]+", "-", name).strip("-").lower(),
                                           re.sub(r"[^A-Za-z0-9]+", "", implementation).lower())
             os.makedirs(out, exist_ok=True)

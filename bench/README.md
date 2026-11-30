@@ -16,7 +16,7 @@ turn their CSV output into tables and figures. They are built with the project (
 | `gpu/*.cu` | Optional NVIDIA cuPQC baselines (`OPENPQC_CUPQC_DIR`) |
 | `gpu/exp_*_sycl.cpp`, `cpu/exp_drbg_rate.cpp` | Experiments on the path between the host and the kernels (`OPENPQC_PERF_EXPERIMENTS`): overlapped copies, launch variants and sizes, host randomness, ML-DSA's variants, SLH-DSA verification |
 | `compare_gpu.py`, `compare_latency.py` | Tables from the CSV files |
-| `measure_variants.py` | Times the backends' launch variants against the library's kernels on one device, and says whether any is slower ([Device classes](#device-classes-of-the-launch-variants)) |
+| `measure_variants.py` | Times the backends' launch variants against the library's kernels on one device, and says whether any is slower ([The launch variants on a device](#the-launch-variants-on-a-device)) |
 | `plot_cpu_vs_gpu.py`, `plot_platforms.py`, `plot_latency.py` | Figures from the CSV files |
 | `bench_common.hpp` | Statistics, timing and GPU monitoring shared by the benchmarks |
 | `CMakeLists.txt` | The benchmark targets, built with `OPENPQC_BUILD_BENCHMARKS` |
@@ -49,33 +49,25 @@ costs when comparing results; batch throughput and single-operation latency meas
   [docs/GPU_ACCELERATION.md](../docs/GPU_ACCELERATION.md)
 - The HiPerGator plots are in [figures/](../figures/), next to the logo.
 
-## Device classes of the launch variants
+## The launch variants on a device
 
 A build with `OPENPQC_PERF_EXPERIMENTS` holds launch variants of the three SYCL backends
 ([ML-KEM](../src/ML/KEM/sycl/openpqc_mlkem_sycl.h), [ML-DSA](../src/ML/DSA/README.md#gpu-backend-sycl),
-[SLH-DSA](../src/SLH/DSA/README.md#experiments)). The sizes at which they change what they launch were fitted on one
-GPU, so a context takes a variant only on a device of a class on which the variant was measured and kept; on
-every other device it keeps the library's kernels, whatever variant it is asked for. The classes are those of `device_class` (`src/Core/sycl/opqc_sycl_runtime.hpp`): a GPU of
-NVIDIA, a CPU device, and `other`. Each backend's table is `experiment::measured_on` in its source:
+[SLH-DSA](../src/SLH/DSA/README.md#experiments)). A context takes them on every GPU, whatever its vendor: nothing
+in the backends asks which GPU it is. The sizes at which the variants change what they launch follow the number
+of compute units that the device reports; the constants in them were fitted on one GPU. On a device that is no GPU
+a context keeps the library's kernels in place of ML-KEM's side-by-side launches and of ML-DSA's variants, which
+were slower on the CPU device measured.
 
-| Class | ML-KEM | ML-DSA | SLH-DSA Verify | Measured on |
-| --- | --- | --- | --- | --- |
-| NVIDIA GPU | both variants | both | both | An RTX 2080 SUPER, under DPC++ and under AdaptiveCpp |
-| CPU device | 1 (the PRF outputs in one launch) | none | 1 (Verify's own launch size) | AdaptiveCpp's OpenMP host device, 32 virtual cores |
-| `other` (the GPUs of other vendors, accelerators) | none | none | none | Not measured |
-
-To measure a device, build with `OPENPQC_PERF_EXPERIMENTS` and the benchmarks, and run
+To see what the variants do on a device, build with `OPENPQC_PERF_EXPERIMENTS` and the benchmarks, and run
 
 ```sh
 python3 bench/measure_variants.py build --device 0     # the index that the GPU tests print for the device
 ```
 
-It runs the three experiment programs, which take the variants on any device
+It runs the three experiment programs, which take every variant on any device
 (`opqc_sycl_<scheme>_testing_set_any_device`), and writes for every size of call the time on each variant as a
 multiple of the time on the library's kernels, and for every variant whether any call was slower (by more than 5 %).
-A variant that is no slower anywhere may be added for that class in `measured_on`; a new class (the GPUs of another
-vendor) also needs its line in `device_class`, and its row here. The test case "device classes" of the fault-injection tests then
-checks what a context of the device takes.
 
 Measured on 2026-11-29 on one machine, kernels only, medians: every operation of every parameter set (SLH-DSA
 Verify: SHA2-128s with SHA2-128f under DPC++, with SHAKE-256f under AdaptiveCpp) on each variant, in calls of 1 to
@@ -93,11 +85,12 @@ On the GPU a variant made these calls slower by more than 3 %, the same in two p
 with stages side by side (1.03 under DPC++, 1.10 under AdaptiveCpp), ML-KEM-1024 Encaps of 768 with the same
 (1.05, 1.04), and ML-DSA-65 and -87 KeyGen of 768 with shared launches (1.04 to 1.06). 768 is the largest call
 whose launches are shared on that card (16 operations per compute unit): for the larger parameter sets the size
-at which the variants switch is a little too high. The variants are kept on the class all the same; the sizes are
-not yet fitted again. On the CPU device a variant is kept only where no call was slower by more than 5 %.
+at which the variants switch is a little too high, and the sizes are not yet fitted again. On the CPU device
+SLH-DSA's team of work-items per signature, which a context takes there, made the verification of one signature
+6 and 11 % slower and calls of 32 and more several times faster.
 
-The RTX 2080 SUPER is the only GPU measured. Another NVIDIA GPU takes the variants because of its class, with
-sizes that follow its count of compute units; nothing has shown yet that they gain there.
+The RTX 2080 SUPER is the only GPU measured. Nothing has shown yet that the variants gain on another GPU, of
+NVIDIA or of another vendor: the script above says it for the GPU it runs on.
 
 ## Limits
 

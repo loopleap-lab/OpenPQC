@@ -1515,22 +1515,6 @@ void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Keys k
 // variant, in the self-test of create too.
 std::atomic<unsigned> initial_experiment{0};
 
-// The variants that a context takes on a device of class c: those that were measured on a device of that class
-// and kept (bench/measure_variants.py; bench/README.md, Device classes, has the devices, the figures and the
-// calls that a variant makes slower). A class that was not measured takes none: its contexts keep the library's
-// launches.
-//   nvidia_gpu   both
-//   cpu          VERIFY_LAUNCH. A team of work-items per signature made the verification of one signature
-//                slower there (6 and 11 %), though calls of 32 and more several times faster
-//   other        none: not measured
-constexpr unsigned measured_on(openpqc::gpu::DeviceClass c) {
-    using openpqc::gpu::DeviceClass;
-    return c == DeviceClass::nvidia_gpu ? ALL : c == DeviceClass::cpu ? VERIFY_LAUNCH : 0u;
-}
-// Whether the contexts created from now on take every variant on any device: not unless a program that measures
-// the variants, or tests them, has said so (opqc_sycl_slhdsa_testing_set_any_device).
-std::atomic<bool> any_device{false};
-
 } // namespace experiment
 #endif // OPENPQC_SLHDSA_SYCL_EXPERIMENTS
 
@@ -1781,7 +1765,6 @@ struct opqc_sycl_slhdsa : openpqc::gpu::Context<gpu::SECTIONS> {
     std::size_t local_mem_bytes = 0;   // info::device::local_mem_size
 #if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
     unsigned experiment = 0;        // Verify's variant (opqc_sycl_slhdsa_set_experiment); 0: the library's launches
-    unsigned measured = 0;          // the variants that the context's device takes (experiment::measured_on)
     unsigned verify_team = 0;       // VERIFY_TEAM: the work-items per signature; 0: from the launch's size
     unsigned verify_group = 0;      // the largest work-group of verify_ht_team: the device's, at most VERIFY_GROUP
     unsigned device_group = 0;      // (what the device allows, at most VERIFY_GROUP)
@@ -2030,10 +2013,7 @@ int create_context(opqc_sycl_slhdsa** out, int param_set, std::size_t max_batch,
 #if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
         // before the self-test, which then verifies on the variant; the device is taken as full with 1024
         // work-items per compute unit (an NVIDIA GPU's streaming multiprocessors: 32 warps on each)
-        ctx->measured = gpu::experiment::any_device.load()
-                                ? gpu::experiment::ALL
-                                : gpu::experiment::measured_on(openpqc::gpu::device_class(dev));
-        ctx->experiment = gpu::experiment::initial_experiment.load() & ctx->measured;
+        ctx->experiment = gpu::experiment::initial_experiment.load();
         ctx->verify_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
         const std::size_t group = std::min<std::size_t>(dev.get_info<sycl::info::device::max_work_group_size>(),
                                                         dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
@@ -2365,8 +2345,7 @@ CallMessages internal_messages(const std::uint8_t* mprime, const std::uint64_t* 
 // and, in one call, the verification of the signature and of its tampered copy. The hashes of pk, sk and the
 // signature must be the CPU library's answers, and the verdicts 0 and OPENPQC_ERR_INVALID_SIGNATURE. In a build
 // with Verify's variants (OPENPQC_PERF_EXPERIMENTS) that call runs on the library's launches, and a second one
-// like it on the variants that the context's device takes, all at once (their kernels are those of each alone;
-// the library's launches again on a device that takes none), with verdicts of its own: a variant
+// like it on both variants at once, whose kernels are those of each alone, with verdicts of its own: a variant
 // chosen later (opqc_sycl_slhdsa_set_experiment) then launches nothing that has not passed, and the context keeps
 // the variant it had. Its
 // device memory holds the inputs and, everywhere else, a pattern (0xA5: no answer and no verdict), so that only
@@ -2452,7 +2431,7 @@ int self_test(opqc_sycl_slhdsa* ctx) {
 #endif
         if (rc == 0) rc = verify_any(ctx, d + o_sig, m, d + o_pk, true, status, 2);
 #if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-        ctx->experiment = gpu::experiment::ALL & ctx->measured;   // (none: the library's launches once more)
+        ctx->experiment = gpu::experiment::ALL;
         if (rc == 0) rc = verify_any(ctx, d + o_sig, m, d + o_pk, true, status + 2, 2);
 #endif
         if (rc == 0) rc = get(o_pk, z.pk + z.sk);
@@ -2666,19 +2645,17 @@ extern "C" int opqc_sycl_slhdsa_memcpy_async(opqc_sycl_slhdsa* ctx, void* dst, c
 extern "C" int opqc_sycl_slhdsa_set_experiment(opqc_sycl_slhdsa* ctx, unsigned variant) {
     if (!ctx || variant > gpu::experiment::ALL) return -1;
     const Lock lock(ctx->mutex);
-    ctx->experiment = variant & ctx->measured;   // those measured on the device's class (experiment::measured_on)
+    ctx->experiment = variant;
     return 0;
 }
 
-// Testing interfaces (openpqc_slhdsa_sycl.h): the variant that the contexts created from now on start with,
-// whether they take every variant on any device, and the work-items per signature and the largest work-group of
-// the context's later calls on VERIFY_TEAM
+// Testing interfaces (openpqc_slhdsa_sycl.h): the variant that the contexts created from now on start with, and
+// the work-items per signature and the largest work-group of the context's later calls on VERIFY_TEAM
 extern "C" int opqc_sycl_slhdsa_testing_set_initial_experiment(unsigned variant) {
     if (variant > gpu::experiment::ALL) return -1;
     gpu::experiment::initial_experiment.store(variant);
     return 0;
 }
-extern "C" void opqc_sycl_slhdsa_testing_set_any_device(int any) { gpu::experiment::any_device.store(any != 0); }
 extern "C" int opqc_sycl_slhdsa_testing_set_verify_team(opqc_sycl_slhdsa* ctx, unsigned verify_team,
                                                         unsigned verify_group) {
     if (!ctx || verify_team > gpu::experiment::MAX_TEAM) return -1;

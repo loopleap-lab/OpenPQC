@@ -1168,8 +1168,7 @@ int usage(const char* why) {
 int main(int argc, char** argv) {
 #if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)   // the tests slhdsa_sycl_variant<N>: every context on that variant
     if (!openpqc_test::start_on_experiment("OPENPQC_SLHDSA_SYCL_EXPERIMENT", "openpqc_slhdsa_sycl",
-                                           opqc_sycl_slhdsa_testing_set_initial_experiment,
-                                           opqc_sycl_slhdsa_testing_set_any_device))
+                                           opqc_sycl_slhdsa_testing_set_initial_experiment))
         return 1;
 #endif
     const int count = opqc_sycl_device_count();

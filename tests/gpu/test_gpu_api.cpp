@@ -740,8 +740,7 @@ int main(int argc, char** argv) {
                              opqc_sycl_mldsa_testing_set_initial_experiment,
                              opqc_sycl_mldsa_testing_set_any_device) ||
         !start_on_experiment("OPENPQC_SLHDSA_SYCL_EXPERIMENT", "openpqc_slhdsa_sycl",
-                             opqc_sycl_slhdsa_testing_set_initial_experiment,
-                             opqc_sycl_slhdsa_testing_set_any_device))
+                             opqc_sycl_slhdsa_testing_set_initial_experiment))
         return 1;
 #endif
     const int count = openpqc_gpu_device_count();

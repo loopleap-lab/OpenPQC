@@ -1060,12 +1060,10 @@ machine only: an RTX 2080 SUPER under DPC++ (all twelve sets) and, for sets 1 an
 card and on its OpenMP host device. With DPC++, for SHA2-128f and SHA2-128s, kernels only, in contexts of the
 GPU API's default `max_batch`: one signature in 1.40 ms and 0.54 ms (the library: 10.1 ms and 3.04 ms), 232 k and
 655 k per second at 512 signatures (13.4 k and 5.3 k), and 529 k per second at 12,000 SHA2-128f and 1.57 M at
-32,768 SHA2-128s signatures. The team sizes are fitted to that card. A context takes a variant only on a device
-of a class on which the variant was measured and kept
-([bench](../../../bench/README.md#device-classes-of-the-launch-variants)): both on an NVIDIA GPU; on a CPU device the
-launch size alone (on AdaptiveCpp's OpenMP device a team per signature made the verification of one signature 6 to
-11 % slower, and calls of 32 and more several times faster); none on any other device, whose class has not been
-measured. The copies are not overlapped by the
+32,768 SHA2-128s signatures. The team sizes are fitted to that card. Every device takes both variants; on
+AdaptiveCpp's OpenMP host device a team per signature made the verification of one signature 6 to 11 % slower, and
+calls of 32 and more several times faster
+([bench](../../../bench/README.md#the-launch-variants-on-a-device)). The copies are not overlapped by the
 library, and KeyGen's pair-wise consistency test keeps the library's Verify. `slhdsa_sycl_faults` runs its
 verification cases on every variant, with a call of three of Verify's own launches where a variant has them, and
 create's self-test, where a build has it, verifies a second time on the variants.

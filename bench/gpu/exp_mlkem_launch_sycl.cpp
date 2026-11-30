@@ -8,9 +8,9 @@
 //                              [cool_to_c=0] [device=-1] [ops=keygen,encaps,decaps] [variants=0,1,2,3]
 //    or: exp_mlkem_launch_sycl check [n=32768]
 // Variants: opqc_sycl_mlkem_set_experiment (0: the library's launches), on any device: the program tells the
-// backend to take them where they were not measured too (opqc_sycl_mlkem_testing_set_any_device), since measuring
-// them there is what it is for (bench/measure_variants.py). Prints CSV, kernel only. check compares every variant
-// with the library's bytes for the three levels, invalid keys and a changed ciphertext included.
+// backend to take them on a device that is no GPU too (opqc_sycl_mlkem_testing_set_any_device), since measuring
+// and comparing them there is what it is for (bench/measure_variants.py). Prints CSV, kernel only. check compares
+// every variant with the library's bytes for the three levels, invalid keys and a changed ciphertext included.
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -184,8 +184,7 @@ int main(int argc, char** argv) {
     const std::string name = opqc_sycl_mlkem_device_name(ctx.p);
     const bool nvidia = name.find("NVIDIA") != std::string::npos;
     if (!nvidia) cool_to_c = 0;
-    std::fprintf(stderr, "# %s on %s (device class: %s)\n", opqc_sycl_implementation(), name.c_str(),
-                 opqc_sycl_device_class(device));
+    std::fprintf(stderr, "# %s on %s\n", opqc_sycl_implementation(), name.c_str());
     std::string impl = std::string("openpqc-sycl-") + opqc_sycl_implementation();
     for (auto& ch : impl) ch = ch == '+' ? 'p' : static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     bench::GpuMonitor mon;

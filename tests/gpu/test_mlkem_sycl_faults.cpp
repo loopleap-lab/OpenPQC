@@ -853,39 +853,35 @@ int on_variant([[maybe_unused]] int device, unsigned variant) {
     return static_cast<int>(taken);
 }
 
-// A context takes a variant only on a device of a class on which the variant was measured (openpqc::mlkem::gpu::experiment::
-// measured_on): what set_experiment leaves of each variant on this device, that a device of a class that was
-// not measured keeps the library's launches for every variant, and that the testing interface for measuring them
-// there (opqc_sycl_mlkem_testing_set_any_device) makes a new context take them all.
-void device_classes([[maybe_unused]] int device) {
+// A context takes both variants on a GPU, whatever its vendor, and PRF_ONCE alone on any other device
+// (openpqc::mlkem::gpu::experiment::taken_on): what set_experiment leaves of each variant on this device, and that the testing
+// interface for measuring and testing them elsewhere (opqc_sycl_mlkem_testing_set_any_device) makes a new context
+// take them all.
+void device_rule([[maybe_unused]] int device) {
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
     namespace ex = openpqc::mlkem::gpu::experiment;
-    using openpqc::gpu::DeviceClass;
-    static_assert(ex::measured_on(DeviceClass::other) == 0, "a class that was not measured takes no variant");
     constexpr unsigned ALL = ex::PRF_ONCE | ex::SIDE_BY_SIDE;
+    static_assert(ex::taken_on(true) == ALL, "a GPU takes every variant: nothing here asks which GPU it is");
     sycl::device dev;
     CHECK(openpqc::gpu::select_device(device, dev));
-    const unsigned measured = ex::measured_on(openpqc::gpu::device_class(dev));
+    const unsigned takes = ex::taken_on(dev.is_gpu());
     opqc_sycl_mlkem* ctx = nullptr;
     CHECK(opqc_sycl_mlkem_create(&ctx, 768, 1, device) == 0 && ctx);
     if (ctx) {
-        CHECK(ctx->measured == measured);
+        CHECK(ctx->takes == takes);
         for (unsigned v = 0; v <= ALL; v++)
-            CHECK(opqc_sycl_mlkem_set_experiment(ctx, v) == 0 && ctx->experiment == (v & measured));
-        ctx->measured = ex::measured_on(DeviceClass::other);
-        for (unsigned v = 0; v <= ALL; v++) CHECK(opqc_sycl_mlkem_set_experiment(ctx, v) == 0 && ctx->experiment == 0);
+            CHECK(opqc_sycl_mlkem_set_experiment(ctx, v) == 0 && ctx->experiment == (v & takes));
         opqc_sycl_mlkem_destroy(ctx);
     }
     opqc_sycl_mlkem_testing_set_any_device(1);
     ctx = nullptr;
     CHECK(opqc_sycl_mlkem_create(&ctx, 768, 1, device) == 0 && ctx);
     if (ctx) {
-        CHECK(ctx->measured == ALL && opqc_sycl_mlkem_set_experiment(ctx, ALL) == 0 && ctx->experiment == ALL);
+        CHECK(ctx->takes == ALL && opqc_sycl_mlkem_set_experiment(ctx, ALL) == 0 && ctx->experiment == ALL);
         opqc_sycl_mlkem_destroy(ctx);
     }
     opqc_sycl_mlkem_testing_set_any_device(0);
-    std::printf("  device classes: a context of this device takes variant %u of %u; none on a device that was not "
-                "measured\n", measured, ALL);
+    std::printf("  device rule: a context of this device takes variant %u of %u\n", takes, ALL);
 #endif
 }
 
@@ -1199,8 +1195,8 @@ int main(int argc, char** argv) {
         none_held("create");
         self_test_kernels(d, o, VARIANTS);
         none_held("kernels");
-        device_classes(d);
-        none_held("device classes");
+        device_rule(d);
+        none_held("device rule");
         std::fflush(stdout);
     }
     if (failures) {

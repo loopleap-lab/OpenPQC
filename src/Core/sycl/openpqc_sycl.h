@@ -175,11 +175,6 @@ OPENPQC_API const char *opqc_sycl_implementation(void);
 OPENPQC_API int opqc_sycl_device_count(void);
 OPENPQC_API const char *opqc_sycl_device_name(int i);
 OPENPQC_API const char *opqc_sycl_device_platform(int i);
-/* The class of device i, or for -1 of the default device as create takes it: "nvidia_gpu", "cpu" or "other".
- * In a build with the backends' launch variants (OPENPQC_PERF_EXPERIMENTS) a context takes a variant only on a
- * device of a class on which the variant was measured and kept; "other" is every class that was not measured.
- * "" if there is no such device. The string is constant. */
-OPENPQC_API const char *opqc_sycl_device_class(int i);
 
 #ifdef __cplusplus
 }

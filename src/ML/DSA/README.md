@@ -993,12 +993,11 @@ Verify and Sign's rounds sample the challenge, in the same passes for every inpu
 (`sycl/mldsa_sycl_in_step.hpp`): the scheme's functions have loops whose lengths depend on the data, which the
 work-items of a warp leave at different times, and they build their result in device memory a byte or a word at a
 time. The second is taken from 4 signatures (hints) and 48 work-items (challenge) in a launch; below that the
-scheme's functions are faster. A context takes a variant only on a device of a class on which the variant was
-measured and kept ([bench](../../../bench/README.md#device-classes-of-the-launch-variants)): both on an NVIDIA GPU;
-none on a CPU device, which has no warps (AdaptiveCpp's OpenMP device ran calls of 512 operations up to 10 %
-slower with the first, up to 8 % with the second, and Verify 1.15 to 1.39 times as long with both); none on any
-other device, whose class has not been measured. Measured on one machine only, an RTX 2080 SUPER under DPC++,
-kernels only, both variants against the library's kernels in the same build, ML-DSA-44 / -65 / -87: one KeyGen 1.27 / 1.21 / 1.17×
+scheme's functions are faster. Both variants are taken on GPU devices only, of any vendor: a CPU device has no
+warps, and AdaptiveCpp's OpenMP device ran calls of 512 operations up to 10 % slower with the first, up to 8 %
+with the second, and Verify 1.15 to 1.39 times as long with both
+([bench](../../../bench/README.md#the-launch-variants-on-a-device)). Measured on one machine only, an RTX 2080 SUPER
+under DPC++, kernels only, both variants against the library's kernels in the same build, ML-DSA-44 / -65 / -87: one KeyGen 1.27 / 1.21 / 1.17×
 faster, one Sign 1.06 / 1.16 / 1.11×, one Verify 1.63 / 1.53 / 1.40×; Verify of 32 signatures 2.36 / 2.03 / 1.91×
 and of 512 1.56 / 1.60 / 1.47×; at 32,768 Sign 1.10 / 1.09 / 1.08× and Verify 1.11 / 1.11 / 1.07×, KeyGen
 unchanged from 1,024 on. The sizes at which the variants switch are fitted to that card, and a little too high

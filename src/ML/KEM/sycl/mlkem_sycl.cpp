@@ -1128,21 +1128,13 @@ void keygen_pct(sycl::queue& q, const Workspace& ws, const std::uint8_t* ek, con
 // the self-test of create included.
 std::atomic<unsigned> initial_experiment{0};
 
-// The variants that a context takes on a device of class c: those that were measured on a device of that class
-// and kept (bench/measure_variants.py; bench/README.md, Device classes, has the devices, the figures and the
-// calls that a variant makes slower). A class that was not measured takes none: its contexts keep the library's
-// launches.
-//   nvidia_gpu   both
-//   cpu          PRF_ONCE. Stages that share a launch keep a GPU busy that the library's launches leave idle;
-//                on a CPU device they made calls of 512 operations and more slower (Decaps of 4,096: 2.1 to
-//                2.5 times the library's time), though calls of up to 32 faster
-//   other        none: not measured
-constexpr unsigned measured_on(openpqc::gpu::DeviceClass c) {
-    using openpqc::gpu::DeviceClass;
-    return c == DeviceClass::nvidia_gpu ? PRF_ONCE | SIDE_BY_SIDE : c == DeviceClass::cpu ? PRF_ONCE : 0u;
-}
-// Whether the contexts created from now on take every variant on any device: not unless a program that measures
-// the variants, or tests them, has said so (opqc_sycl_mlkem_testing_set_any_device).
+// The variants that a context takes: both on a GPU, whatever its vendor; PRF_ONCE alone on any other device.
+// Stages that share a launch keep a GPU busy that the library's launches leave idle; on the one CPU device
+// measured, AdaptiveCpp's OpenMP host device, they made calls of 512 operations and more slower (Decaps of 4,096:
+// 2.1 to 2.5 times the library's time), though calls of up to 32 faster. PRF_ONCE was never slower.
+constexpr unsigned taken_on(bool gpu) { return gpu ? PRF_ONCE | SIDE_BY_SIDE : PRF_ONCE; }
+// Whether the contexts created from now on take every variant on a device that is no GPU too: not unless a
+// program that measures the variants, or tests them, has said so (opqc_sycl_mlkem_testing_set_any_device).
 std::atomic<bool> any_device{false};
 
 } // namespace experiment
@@ -1174,7 +1166,7 @@ struct opqc_sycl_mlkem : openpqc::gpu::Context<openpqc::mlkem::gpu::SECTIONS> {
     std::unordered_map<void*, Allocation> allocations;   // under the lock
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
     unsigned experiment = 0;   // the launch variant the calls run (set_variant); 0: the library's launches
-    unsigned measured = 0;     // the variants that the context's device takes (experiment::measured_on)
+    unsigned takes = 0;        // the variants that the context's device takes (experiment::taken_on)
 #endif
 
     opqc_sycl_mlkem(const sycl::device& dev, int lvl, std::size_t batch, const sycl::context* app)
@@ -1191,8 +1183,8 @@ using openpqc::mlkem::gpu::KEYGEN_SECRETS;
 
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
 // The launch variant that the context's calls run from now on: what `variant` has of the variants that the
-// context's device takes (experiment::measured_on: those measured on its class of devices)
-void set_variant(opqc_sycl_mlkem* ctx, unsigned variant) { ctx->experiment = variant & ctx->measured; }
+// context's device takes (experiment::taken_on: SIDE_BY_SIDE on a GPU only)
+void set_variant(opqc_sycl_mlkem* ctx, unsigned variant) { ctx->experiment = variant & ctx->takes; }
 #endif
 
 // Zeroizes the given secret workspace sections of the first `ops` operations; the memsets are
@@ -1653,8 +1645,7 @@ int create_context(opqc_sycl_mlkem** out, int level, std::size_t max_batch, int 
                             reinterpret_cast<std::uint32_t*>(extra) + 1};
 #if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
         namespace ex = gpu::experiment;
-        ctx->measured = ex::any_device.load() ? ex::PRF_ONCE | ex::SIDE_BY_SIDE
-                                              : ex::measured_on(openpqc::gpu::device_class(dev));
+        ctx->takes = ex::taken_on(dev.is_gpu() || ex::any_device.load());
         set_variant(ctx.get(), ex::initial_experiment.load());   // before the self-test
 #endif
 #if OPQC_MLKEM_SYCL_SELF_TEST
