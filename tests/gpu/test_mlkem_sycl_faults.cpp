@@ -349,7 +349,7 @@ int failures = 0;
 constexpr std::size_t N = 257, BATCH = 100;
 constexpr std::size_t PK = OPENPQC_MLKEM768_PUBLICKEYBYTES, SK = OPENPQC_MLKEM768_SECRETKEYBYTES, CT = OPENPQC_MLKEM768_CIPHERTEXTBYTES;
 // The kernel launches per chunk of the variant that the cases run on (on_variant sets them): the library's, here,
-// or those of a launch variant of the backend (mlkem_sycl.cpp, experiment; a build with OPENPQC_PERF_EXPERIMENTS).
+// or those of a launch variant of the backend (ML/KEM/sycl/experiments.hpp; a build with OPENPQC_PERF_EXPERIMENTS).
 // With the PRF outputs of Encaps and Decaps in one launch, those two have one fewer; side by side, KeyGen has
 // sample_matrix with prf, Encaps hash_ek and encaps_seed with sample_matrix, and Decaps decrypt with the check, J
 // and sample_matrix, then (K', r'). hash_ek is KeyGen's last launch and keygen_arith the one before it, and
@@ -831,7 +831,7 @@ void failed_create(int device) {
 }
 
 // The cases run on one variant of the backend's launches at a time: 0, the library's, and in a build with
-// OPENPQC_PERF_EXPERIMENTS also 1 to 3 (mlkem_sycl.cpp, experiment). on_variant makes `variant` the one that
+// OPENPQC_PERF_EXPERIMENTS also 1 to 3 (ML/KEM/sycl/experiments.hpp). on_variant makes `variant` the one that
 // every Fixture gives its context, and sets the launches per chunk to those of the variant as a context of the
 // device takes it (a device that is no GPU keeps the library's launches where stages would share one). Returns
 // the variant that such a context runs, or -1 if none could be made.
@@ -1090,7 +1090,7 @@ int layout() {
 }
 
 // "answers present|absent <file>...": whether the files hold the 15 answers of the self-test of create
-// (mlkem_sycl_self_test.hpp: five per level), with the expectation that the caller gives (test gpu_self_test:
+// (ML/KEM/sycl/self_test.hpp: five per level), with the expectation that the caller gives (test gpu_self_test:
 // "present" in FIPS 140-3 mode, and in a build that gives every object OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST;
 // "absent" otherwise). Only the build that compiles the self-test has the answers to look for.
 int answers(int argc, char** argv) {
