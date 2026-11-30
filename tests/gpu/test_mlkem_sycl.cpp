@@ -61,6 +61,9 @@
 #include "openpqc/testing.h"
 #include "ML/KEM/sycl/mlkem_sycl_self_test.hpp"
 #include "ML/KEM/sycl/openpqc_mlkem_sycl.h"
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+#include "test_experiment.hpp"
+#endif
 
 // Whether the library's create runs the known-answer self-test: in FIPS 140-3 mode, and in a build that gives
 // every object (this test's too) the developer definition OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST
@@ -806,6 +809,12 @@ std::size_t self_test_values(bool print) {
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)   // the tests mlkem_sycl_variant<N>: every context on that variant
+    if (!openpqc_test::start_on_experiment("OPENPQC_MLKEM_SYCL_EXPERIMENT", "openpqc_mlkem_sycl",
+                                           opqc_sycl_mlkem_testing_set_initial_experiment,
+                                           opqc_sycl_mlkem_testing_set_any_device))
+        return 1;
+#endif
     const bool values = argc > 1 && std::strcmp(argv[1], "self-test-values") == 0;
     const bool threads_only = argc > 1 && std::strcmp(argv[1], "threads") == 0;
     const std::size_t bad_values = self_test_values(values);

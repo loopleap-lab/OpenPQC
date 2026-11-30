@@ -6,7 +6,9 @@
 // Compiles the backend's source itself (mldsa_sycl.cpp) to call its stages one by one, and
 // waits after each stage, so each stage's time is measured on the host. Signing runs its
 // rounds as the library does (gpu::sign), with a probe that waits for every stage and takes
-// its time; the times of a stage are added up over the rounds of a call.
+// its time; the times of a stage are added up over the rounds of a call. In a build with OPENPQC_PERF_EXPERIMENTS
+// also the launches of the backend's variant 3 (keygen-variant, verify-variant, sign-variant) and the stages that
+// Verify's launches hold, each alone (verify-parts).
 //
 // Laptop GPUs change their clock between runs, so a comparison of two runs should compare
 // each stage relative to stages whose code is the same in both (e.g. the hashing stages).
@@ -102,8 +104,52 @@ void profile(opqc_sycl_mldsa* ctx, std::size_t n, int trials, const char* impl) 
                 {"c~' = H(mu || w1)", [=, &q, &ws] { verify_final<P>(q, ws, s, status, n); }}};
     };
     const auto verify_many = verify_stages(sig, 1), verify_one = verify_stages(sig1, 0);
-    for (const auto& [op, stages] : {std::pair{"keygen", &keygen_stages}, std::pair{"verify", &verify_many},
-                                     std::pair{"verify-1key", &verify_one}}) {
+    std::vector<std::pair<const char*, const std::vector<Stage>*>> ops = {
+            {"keygen", &keygen_stages}, {"verify", &verify_many}, {"verify-1key", &verify_one}};
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    // The shared launches of variant 3 (experiment::together, with the kernels that experiment::steps takes for
+    // n; the variant shares them in calls that experiment::shares), a key per operation
+    const auto hints = [&](auto run) {
+        switch (experiment::steps(experiment::ALL, n)) {
+        case 0: run(verify_prepare_work<P, true, false, true, 0>(ws, sig, msgs, nullptr, 1, n)); break;
+        case STEP_HINTS:
+            run(verify_prepare_work<P, true, false, true, STEP_HINTS>(ws, sig, msgs, nullptr, 1, n));
+            break;
+        default:
+            run(verify_prepare_work<P, true, false, true, STEP_HINTS | STEP_BALL>(ws, sig, msgs, nullptr, 1, n, 128));
+            break;
+        }
+    };
+    const std::vector<Stage> keygen_variant = {
+            {"H(xi || k || l)", [&] { keygen_seed<P>(q, ws, seeds, n); }},
+            {"ExpandA + ExpandS",
+             [&] { experiment::together(q, expand_a_work<P>(ws.seeds, 128, ws.matrix, n), expand_s_work<P>(ws, n)); }},
+            {"arithmetic", [&] { keygen_arith<P>(q, ws, pk, sk, n); }},
+            {"tr = H(pk)", [&] { hash_pk<P>(q, pk, sk + 64, S::sk, n); }}};
+    const std::vector<Stage> verify_variant = {
+            {"tr + ExpandA + h + SampleInBall",
+             [&] {
+                 hints([&](const auto& work) {
+                     experiment::together(q, hash_pk_work<P>(pk, ws.tr, 64, n),
+                                          expand_a_work<P>(pk, S::pk, ws.matrix, n), work);
+                 });
+             }},
+            {"arithmetic + mu",
+             [&] {
+                 experiment::together(q, verify_arith_work<P>(ws, sig, pk, 1, n),
+                                      verify_prepare_work<P, true, true, false>(ws, sig, msgs, nullptr, 1, n));
+             }},
+            {"c~' = H(mu || w1)", [&] { verify_final<P>(q, ws, sig, status, n); }}};
+    // The stages that the variant's launches hold, each in a launch of its own
+    const std::vector<Stage> verify_parts = {
+            {"mu", [&] { launch(q, verify_prepare_work<P, true, true, false>(ws, sig, msgs, nullptr, 1, n)); }},
+            {"h + SampleInBall",
+             [&] { launch(q, verify_prepare_work<P, true, false, true>(ws, sig, msgs, nullptr, 1, n)); }},
+            {"h + SampleInBall of the variant", [&] { hints([&](const auto& work) { launch(q, work); }); }}};
+    ops.insert(ops.end(), {{"keygen-variant", &keygen_variant}, {"verify-variant", &verify_variant},
+                           {"verify-parts", &verify_parts}});
+#endif
+    for (const auto& [op, stages] : ops) {
         Profile prof;
         for (int trial = -1; trial < trials; trial++) {   // trial -1: warm-up
             for (const auto& st : *stages) {
@@ -115,7 +161,12 @@ void profile(opqc_sycl_mldsa* ctx, std::size_t n, int trials, const char* impl) 
         }
         prof.print(impl, level, op, n);
     }
-    for (const std::size_t key_step : {std::size_t{1}, std::size_t{0}}) {
+    std::vector<std::pair<std::size_t, Variant>> signs = {{1, {}}, {0, {}}};   // a key each; one key
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    // variant 3: its first stage is the launch before the rounds, shared in calls that experiment::shares
+    signs.push_back({1, {experiment::ALL, 128, ctx->experiment.device_items}});
+#endif
+    for (const auto& [key_step, variant] : signs) {
         Profile prof;
         for (int trial = -1; trial < trials; trial++) {
             std::map<std::string, double> acc;
@@ -131,7 +182,7 @@ void profile(opqc_sycl_mldsa* ctx, std::size_t n, int trials, const char* impl) 
             SignStats st;
             last = bench::now();
             const std::size_t slots = sign<P, true>(q, ws, ctx->schedule, ctx->max_batch, st, sig, sk, key_step,
-                                                    msgs, nullptr, rnd, status, n, probe);
+                                                    msgs, nullptr, rnd, status, n, probe, variant);
             zeroize_workspace(ctx, n, slots, SIGN_SECRETS);
             probe("zeroize");
             if (trial < 0) continue;
@@ -141,7 +192,7 @@ void profile(opqc_sycl_mldsa* ctx, std::size_t n, int trials, const char* impl) 
                              key_step ? "" : " (one key)", n, st.rounds,
                              static_cast<double>(st.attempts) / static_cast<double>(n));
         }
-        prof.print(impl, level, key_step ? "sign" : "sign-1key", n);
+        prof.print(impl, level, variant.kinds != 0 ? "sign-variant" : key_step ? "sign" : "sign-1key", n);
     }
     for (void* p : {static_cast<void*>(seeds), static_cast<void*>(rnd), static_cast<void*>(pk), static_cast<void*>(sk),
                     static_cast<void*>(sig), static_cast<void*>(sig1), static_cast<void*>(msg),

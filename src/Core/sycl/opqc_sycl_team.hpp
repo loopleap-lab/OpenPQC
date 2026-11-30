@@ -127,6 +127,21 @@ void for_each_team(::sycl::queue& q, std::size_t n, std::size_t local_words, F f
     });
 }
 
+// A launch that a stage shapes itself, where for_each_item and for_each_team do not fit: several kinds of work in
+// one launch, each in work-groups of its own, or teams of a size chosen at run time. launch_kernel: `kernel` for
+// every work-item of `work_items`, a multiple of `group`, in work-groups of `group`; launch_command_group: the
+// command group that queues such a kernel with its local memory. They add nothing to the queue's own calls, and
+// every launch of a backend that is not one of the two above goes through them, so that what handles the launches
+// by their helper (the tests that count them, leave them out or make them throw) reaches every launch.
+template <class Kernel>
+void launch_kernel(::sycl::queue& q, std::size_t work_items, std::size_t group, Kernel kernel) {
+    q.parallel_for(::sycl::nd_range<1>(work_items, group), kernel);
+}
+template <class CommandGroup>
+void launch_command_group(::sycl::queue& q, CommandGroup command_group) {
+    q.submit(command_group);
+}
+
 // The type of a team reduction's result: Word itself, or 32 bits for narrower words. A 32-bit result
 // would drop the high half of 64-bit words: an OR of the differences between two 64-bit lanes would then
 // compare half of each lane, and a verification built on it would accept a value that differs only

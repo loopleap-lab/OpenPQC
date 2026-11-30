@@ -210,6 +210,11 @@ set(_openpqc_must_check_defines "")
 if(OPENPQC_FIPS140_3)   # the headers as the objects of a FIPS build see them (Core/openpqc_core.h)
     set(_openpqc_must_check_defines --define OPENPQC_FIPS140_3=1)
 endif()
+if(OPENPQC_PERF_EXPERIMENTS AND OPENPQC_HAVE_SYCL)   # the backends with their variants (src/ML/KEM, ML/DSA, SLH/DSA)
+    list(APPEND _openpqc_must_check_defines --define OPENPQC_MLKEM_SYCL_EXPERIMENTS=1
+                                            --define OPENPQC_MLDSA_SYCL_EXPERIMENTS=1
+                                            --define OPENPQC_SLHDSA_SYCL_EXPERIMENTS=1)
+endif()
 if(CMAKE_READELF)   # the symbols' visibility: a hidden function of a static archive is not exported
     list(APPEND _openpqc_must_check_defines --readelf ${CMAKE_READELF})
 endif()

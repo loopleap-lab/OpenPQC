@@ -80,6 +80,15 @@
 //              Core's count of USM allocations as before; create: the whole workspace of the new context is zero
 //              (no value of its self-test is left in it). Without the self-test (_nopct in an ordinary build):
 //              create launches no kernel and its workspace is zero; the other cases do not apply (the test says so)
+//   variants   (a build with OPENPQC_PERF_EXPERIMENTS, which compiles the backend with its variants) every case
+//              above but self-test runs on each of five: the library's kernels, the backend's three variants, and
+//              both variants with the in-step kernels in launches of every size (on_variant), with the launches
+//              per chunk of each. The launches that the variants' stages shape themselves go through Core's
+//              launch_kernel and launch_command_group, renamed and counted as the others
+//   kernels    (with the self-test of create) the kernels that keypair_derand, sign_derand and verify launch on
+//              every variant, in calls of 1, 5 and 50 operations and of the first size that is too large for a
+//              shared launch, are all among those that create's self-test launched (a kernel: the type of its
+//              function)
 //
 // Usage: test_mldsa_sycl_faults[_nopct] [devices: all (default) or indices, e.g. 2 or 0,3]
 //        test_mldsa_sycl_faults[_nopct] layout: the workspace bytes of this build of the backend, for every level
@@ -103,10 +112,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <typeinfo>
 #include <vector>
 
 // Every header that defines or uses the launch helpers is included before they are renamed below
@@ -148,7 +159,10 @@ struct Launches {
     static inline long shrink_at = 0;
     static inline long throw_at = 0;
     static inline long inject_at = 0;
+    static inline std::set<std::string> kernels;   // the kernels launched or left out since the test cleared it
     static void reset() { count = skip_from = skip_at = shrink_at = throw_at = inject_at = 0; }
+    template <class Kernel>
+    static void note() { kernels.insert(typeid(Kernel).name()); }
     static bool admit(sycl::queue& q, std::size_t& n) {
         ++count;
         if (inject_at > 0 && count == inject_at) inject_asynchronous_error(q);
@@ -162,12 +176,30 @@ struct Launches {
 
 template <unsigned GroupSize = 128, class F>
 void counted_for_each_item(sycl::queue& q, std::size_t n, F f) {
+    Launches::note<F>();
     if (Launches::admit(q, n)) for_each_item<GroupSize>(q, n, f);
 }
 
 template <class Word, unsigned TeamSize, unsigned TeamsPerGroup, class F>
 void counted_for_each_team(sycl::queue& q, std::size_t n, std::size_t local_words, F f) {
+    Launches::note<F>();
     if (Launches::admit(q, n)) for_each_team<Word, TeamSize, TeamsPerGroup>(q, n, local_words, f);
+}
+
+// The launches that the variants' stages shape themselves (several kinds of work in one): counted, left out and
+// thrown as the others; there is no one operation to run them without (shrink_at)
+template <class Kernel>
+void counted_launch_kernel(sycl::queue& q, std::size_t work_items, std::size_t group, Kernel kernel) {
+    std::size_t none = 0;
+    Launches::note<Kernel>();
+    if (Launches::admit(q, none)) launch_kernel(q, work_items, group, kernel);
+}
+
+template <class CommandGroup>
+void counted_launch_command_group(sycl::queue& q, CommandGroup command_group) {
+    std::size_t none = 0;
+    Launches::note<CommandGroup>();
+    if (Launches::admit(q, none)) launch_command_group(q, command_group);
 }
 
 // The backend's lock (its Lock): the constructions since reset(); construction number throw_at > 0 throws
@@ -245,10 +277,14 @@ private:
 #endif
 #define for_each_item counted_for_each_item
 #define for_each_team counted_for_each_team
+#define launch_kernel counted_launch_kernel
+#define launch_command_group counted_launch_command_group
 #define Lock CountedLock
 #include "ML/DSA/sycl/mldsa_sycl.cpp"
 #undef for_each_item
 #undef for_each_team
+#undef launch_kernel
+#undef launch_command_group
 #undef Lock
 
 #include "ML/DSA/openpqc_mldsa.h"
@@ -303,10 +339,21 @@ constexpr std::size_t OPS = 5, BATCH = 2;
 constexpr std::size_t PK = OPENPQC_MLDSA44_PUBLICKEYBYTES, SK = OPENPQC_MLDSA44_SECRETKEYBYTES, SIG = OPENPQC_MLDSA44_BYTES;
 constexpr std::int32_t INVALID = OPENPQC_ERR_INVALID_SIGNATURE;
 constexpr std::int32_t UNTOUCHED = 0x5A5A5A5A;   // a host buffer that no copy reached
-constexpr long KEYGEN_LAUNCHES = 5;              // keygen_seed, expand_a, expand_s, keygen_arith, hash_pk (tr)
-constexpr long VERIFY_LAUNCHES = 5;              // hash_pk, verify_prepare, expand_a, verify_arith, verify_final
-constexpr long SIGN_SETUP_LAUNCHES = 4;          // sign_prepare, expand_a, sign_setup, the list
+// The kernel launches per chunk of the variant that the cases run on (on_variant sets them): the library's, here,
+// or those of a variant of the backend (mldsa_sycl.cpp, experiment; a build with OPENPQC_PERF_EXPERIMENTS). With
+// shared launches, in chunks as small as these: KeyGen has expand_a with expand_s; verification hash_pk with
+// expand_a and the hints and c, then verify_arith with mu; signing sign_prepare with expand_a and sign_setup. The
+// in-step kernels take the place of the scheme's in the same launches. hash_pk is KeyGen's last launch, and a
+// round has the same five, on every variant.
+long KEYGEN_LAUNCHES = 5;                        // keygen_seed, expand_a, expand_s, keygen_arith, hash_pk (tr)
+long VERIFY_LAUNCHES = 5;                        // hash_pk, verify_prepare, expand_a, verify_arith, verify_final
+long SIGN_SETUP_LAUNCHES = 4;                    // sign_prepare, expand_a, sign_setup, the list
 constexpr long ROUND_LAUNCHES = 5;               // expand_mask, sign_commit, sign_challenge, sign_respond, sign_select
+// The variant that Fixture gives its context: 0, the library's kernels; 1 to 3, the backend's variants; IN_STEP_ALL,
+// both variants with the in-step kernels in launches of every size (its hints from 1 signature, c from 1 work-item:
+// in chunks of 2 the backend would not take them)
+constexpr unsigned IN_STEP_ALL = 4;
+unsigned VARIANT = 0;
 const std::uint8_t CTXSTR[] = {'f', 'a', 'u', 'l', 't', 's'};
 
 namespace gpu_ns = openpqc::mldsa::gpu;
@@ -382,6 +429,14 @@ bool raw_copy(opqc_sycl_mldsa* ctx, void* dst, const void* src, std::size_t byte
     }
 }
 
+// Gives the context the variant that the cases run on (VARIANT)
+void take_variant([[maybe_unused]] opqc_sycl_mldsa* ctx) {
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    CHECK(opqc_sycl_mldsa_set_experiment(ctx, VARIANT == IN_STEP_ALL ? 3 : VARIANT) == 0);
+    if (VARIANT == IN_STEP_ALL) ctx->experiment.hints_from = ctx->experiment.ball_from = 1;
+#endif
+}
+
 // A context (max_batch 2) on the device, with the inputs in device memory
 struct Fixture {
     opqc_sycl_mldsa* ctx = nullptr;
@@ -396,6 +451,7 @@ struct Fixture {
         CHECK(opqc_sycl_mldsa_create(&ctx, 44, BATCH, device) == 0);
         Launches::reset();
         if (!ctx) return;
+        take_variant(ctx);
         const auto alloc = [&](std::size_t bytes) {
             return static_cast<std::uint8_t*>(opqc_sycl_mldsa_malloc(ctx, bytes));
         };
@@ -1154,6 +1210,124 @@ void self_test(int device) {
                    " launches), its workspace " + (zero ? "zero" : "NOT zero"));
 }
 
+// The cases run on one variant of the backend's kernels at a time: 0, the library's, and in a build with
+// OPENPQC_PERF_EXPERIMENTS also 1 to 3 (mldsa_sycl.cpp, experiment) and IN_STEP_ALL. on_variant makes `variant` the
+// one that every Fixture gives its context, and sets the launches per chunk to those of the variant as a context of
+// the device takes it (a device that is no GPU keeps the library's kernels). Returns whether such a context shares
+// launches (1), keeps the library's launches (0), or -1 if none could be made.
+int on_variant([[maybe_unused]] int device, unsigned variant) {
+    VARIANT = variant;
+    bool shared = false;
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    opqc_sycl_mldsa* ctx = nullptr;
+    Launches::reset();
+    const int rc = opqc_sycl_mldsa_create(&ctx, 44, BATCH, device);
+    Launches::reset();
+    if (rc != 0 || !ctx) return -1;
+    take_variant(ctx);
+    shared = (ctx->experiment.kinds & gpu_ns::experiment::TOGETHER) != 0;   // chunks of BATCH are small enough
+    opqc_sycl_mldsa_destroy(ctx);
+#endif
+    KEYGEN_LAUNCHES = shared ? 4 : 5;
+    VERIFY_LAUNCHES = shared ? 3 : 5;
+    SIGN_SETUP_LAUNCHES = shared ? 2 : 4;
+    return shared ? 1 : 0;
+}
+
+// The self-test of create runs every kernel that a call of the context can launch: the kernels of keypair_derand,
+// sign_derand and verify (the calls that the self-test makes; KeyGen's pair-wise consistency test among them, in a
+// build with it) on each of `variants` variants, in launches on both sides of every size at which the backend
+// changes kernels (1; 5, the hints in step; 50, c in step too; and the first size at which launches are not
+// shared, if a launch of at most 4096 operations reaches it), must all be among those that create launched. A
+// kernel is known by the type of its function, as the counted launches see it.
+void self_test_kernels(int device, unsigned variants) {
+    const int before = failures;
+    if (!openpqc::mldsa::gpu::CREATE_SELF_TEST) {
+        return report(device, "kernels", before, TEST_NO_SELF_TEST);
+    }
+    std::size_t unshared = 0;   // the first size at which a launch is not shared (0: not on this device, or too large)
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    {
+        opqc_sycl_mldsa* probe = nullptr;
+        Launches::reset();
+        CHECK(opqc_sycl_mldsa_create(&probe, 44, 1, device) == 0);
+        if (probe && (probe->takes & gpu_ns::experiment::TOGETHER) != 0)
+            unshared = probe->experiment.device_items / (2 * gpu_ns::TEAM) + 1;
+        opqc_sycl_mldsa_destroy(probe);
+        if (unshared > 4096) unshared = 0;
+    }
+#endif
+    const std::size_t most = std::max<std::size_t>(unshared, 50);
+    opqc_sycl_mldsa* ctx = nullptr;
+    Launches::reset();
+    Launches::kernels.clear();
+    CHECK(opqc_sycl_mldsa_create(&ctx, 44, most, device) == 0);
+    Launches::reset();
+    const std::set<std::string> tested = Launches::kernels;
+    if (!ctx) return report(device, "kernels", before, "no context");
+    const auto alloc = [&](std::size_t bytes) { return static_cast<std::uint8_t*>(opqc_sycl_mldsa_malloc(ctx, bytes)); };
+    std::uint8_t *seeds = alloc(32 * most), *rnd = alloc(32 * most), *pk = alloc(PK * most), *sk = alloc(SK * most),
+                 *sig = alloc(SIG * most), *msg = alloc(16 * most);
+    auto* offsets = reinterpret_cast<std::uint64_t*>(alloc(8 * (most + 1)));
+    auto* status = reinterpret_cast<std::int32_t*>(alloc(4 * most));
+    const bool memory = seeds && rnd && pk && sk && sig && msg && offsets && status;
+    CHECK(memory);
+    std::set<std::string> launched;
+    std::size_t untested = 0, calls = 0, invalid = 0;
+    if (memory) {
+        Bytes h(32 * most);
+        for (std::size_t i = 0; i < h.size(); i++) h[i] = static_cast<std::uint8_t>(i * 5 + 9 + (i >> 8));
+        std::vector<std::uint64_t> offs(most + 1);
+        for (std::size_t i = 0; i <= most; i++) offs[i] = 16 * i;
+        CHECK(opqc_sycl_mldsa_memcpy(ctx, seeds, h.data(), h.size()) == 0);
+        CHECK(opqc_sycl_mldsa_memcpy(ctx, rnd, h.data(), h.size()) == 0);
+        CHECK(opqc_sycl_mldsa_memcpy(ctx, msg, h.data(), 16 * most) == 0);
+        CHECK(opqc_sycl_mldsa_memcpy(ctx, offsets, offs.data(), 8 * offs.size()) == 0);
+        for (unsigned v = 0; v < variants; v++) {
+            VARIANT = v;
+            take_variant(ctx);
+            for (const std::size_t n : {std::size_t{1}, std::size_t{5}, std::size_t{50}, unshared}) {
+                if (n == 0) continue;
+                Launches::reset();
+                Launches::kernels.clear();
+                Status st(n, UNTOUCHED);
+                const int kg = opqc_sycl_mldsa_keypair_derand(ctx, pk, sk, seeds, n);
+                const int sg = opqc_sycl_mldsa_sign_derand(ctx, sig, msg, offsets, CTXSTR, sizeof CTXSTR, rnd, sk,
+                                                           nullptr, n);
+                const int vf = opqc_sycl_mldsa_verify(ctx, sig, msg, offsets, CTXSTR, sizeof CTXSTR, pk, status, n);
+                const int cp = opqc_sycl_mldsa_memcpy(ctx, st.data(), status, 4 * n);
+                CHECK(kg == 0 && sg == 0 && vf == 0 && cp == 0);
+                for (const std::int32_t verdict : st) invalid += verdict != 0;
+                calls += 3;
+                for (const std::string& k : Launches::kernels) {
+                    const bool first = launched.insert(k).second;
+                    if (first && tested.count(k) == 0 && untested++ < 8)
+                        std::fprintf(stderr, "variant %u, %zu operations: a kernel that create's self-test did not launch: %s\n",
+                                     v, n, k.c_str());
+                }
+            }
+        }
+    }
+    VARIANT = 0;
+    Launches::reset();
+    Launches::kernels.clear();
+    for (void* p : {static_cast<void*>(seeds), static_cast<void*>(rnd), static_cast<void*>(pk), static_cast<void*>(sk),
+                    static_cast<void*>(sig), static_cast<void*>(msg), static_cast<void*>(offsets),
+                    static_cast<void*>(status)})
+        opqc_sycl_mldsa_free(ctx, p);
+    opqc_sycl_mldsa_destroy(ctx);
+    CHECK(!tested.empty() && !launched.empty() && untested == 0 && invalid == 0);
+    report(device, "kernels", before,
+           "create's self-test launched " + std::to_string(tested.size()) + " kernels; " + std::to_string(calls) +
+                   " calls (KeyGen, signing, verification of 1, 5, 50" +
+                   (unshared ? " and " + std::to_string(unshared) : std::string()) + " operations on " +
+                   std::to_string(variants) + " variant(s)) launched " + std::to_string(launched.size()) +
+                   ", of which the self-test had not run " + std::to_string(untested) +
+                   (unshared ? "" : "; no launch of this device, or none of at most 4096 operations, is too large to "
+                                    "be shared") +
+                   "; signatures that did not verify: " + std::to_string(invalid));
+}
+
 // A comma-separated list of integers in [lo, hi], or "all" (an empty list); false if malformed
 bool parse_list(const char* s, long lo, long hi, std::vector<int>& out) {
     out.clear();
@@ -1223,7 +1397,40 @@ int answers(int argc, char** argv) {
 #endif
 }
 
+// A context takes both variants on a GPU, whatever its vendor, and neither on any other device
+// (gpu_ns::experiment::taken_on): what set_experiment leaves of each variant on this device, and that the testing
+// interface for measuring and testing them elsewhere (opqc_sycl_mldsa_testing_set_any_device) makes a new context
+// take them all.
+void device_rule([[maybe_unused]] int device) {
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    namespace ex = gpu_ns::experiment;
+    constexpr unsigned ALL = ex::ALL;
+    static_assert(ex::taken_on(true) == ALL, "a GPU takes every variant: nothing here asks which GPU it is");
+    sycl::device dev;
+    CHECK(openpqc::gpu::select_device(device, dev));
+    const unsigned takes = ex::taken_on(dev.is_gpu());
+    opqc_sycl_mldsa* ctx = nullptr;
+    CHECK(opqc_sycl_mldsa_create(&ctx, 44, 1, device) == 0 && ctx);
+    if (ctx) {
+        CHECK(ctx->takes == takes);
+        for (unsigned v = 0; v <= ALL; v++)
+            CHECK(opqc_sycl_mldsa_set_experiment(ctx, v) == 0 && ctx->experiment.kinds == (v & takes));
+        opqc_sycl_mldsa_destroy(ctx);
+    }
+    opqc_sycl_mldsa_testing_set_any_device(1);
+    ctx = nullptr;
+    CHECK(opqc_sycl_mldsa_create(&ctx, 44, 1, device) == 0 && ctx);
+    if (ctx) {
+        CHECK(ctx->takes == ALL && opqc_sycl_mldsa_set_experiment(ctx, ALL) == 0 && ctx->experiment.kinds == ALL);
+        opqc_sycl_mldsa_destroy(ctx);
+    }
+    opqc_sycl_mldsa_testing_set_any_device(0);
+    std::printf("  device rule: a context of this device takes variant %u of %u\n", takes, ALL);
+#endif
+}
+
 } // namespace faults_test
+
 
 int main(int argc, char** argv) {
     using namespace faults_test;
@@ -1273,29 +1480,49 @@ int main(int argc, char** argv) {
         CHECK(n == 0);
         held += n;
     };
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    constexpr unsigned VARIANTS = 5;   // the library's kernels, the backend's three variants, and IN_STEP_ALL
+#else
+    constexpr unsigned VARIANTS = 1;
+#endif
     for (const int d : devices) {
-        control(d, o);
-        freed();
-        never_run(d, o);
-        freed();
-        fault(d, o);
-        freed();
-        in_loop(d, o);
-        freed();
-        thrown(d, o);
-        freed();
-        rng(d, o);
-        freed();
-        if (openpqc::mldsa::gpu::KEYGEN_PCT) {
-            pct(d, o);
+        for (unsigned v = 0; v < VARIANTS; v++) {
+            const int shared = on_variant(d, v);
+            CHECK(shared >= 0);
+            if (shared < 0) continue;
+            if (VARIANTS > 1)
+                std::printf(" device %d, variant %u%s: launches per chunk: KeyGen %ld, verification %ld, signing %ld "
+                            "before its rounds\n",
+                            d, v, v == IN_STEP_ALL ? " (3 with the in-step kernels at every size)" : "", KEYGEN_LAUNCHES,
+                            VERIFY_LAUNCHES, SIGN_SETUP_LAUNCHES);
+            control(d, o);
             freed();
-        } else {
-            std::printf("  device %d %-9s %s\n", d, "pct",
-                        TEST_ABSENT ": this build of the backend has no pair-wise consistency test");
+            never_run(d, o);
+            freed();
+            fault(d, o);
+            freed();
+            in_loop(d, o);
+            freed();
+            thrown(d, o);
+            freed();
+            rng(d, o);
+            freed();
+            if (openpqc::mldsa::gpu::KEYGEN_PCT) {
+                pct(d, o);
+                freed();
+            } else {
+                std::printf("  device %d %-9s %s\n", d, "pct",
+                            TEST_ABSENT ": this build of the backend has no pair-wise consistency test");
+            }
+            limit(d, o);
+            freed();
         }
-        limit(d, o);
-        freed();
+        CHECK(on_variant(d, 0) == 0);
         self_test(d);
+        freed();
+        self_test_kernels(d, VARIANTS > 1 ? 4 : 1);   // 0 to 3, at the sizes the backend chooses
+        freed();
+        device_rule(d);
         freed();
     }
     std::printf("result: %s, ML-DSA-44 (%s, %s) on %zu device(s), %d failed check(s); USM allocations held after "

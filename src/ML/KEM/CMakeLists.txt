@@ -57,7 +57,13 @@ add_library(openpqc::mlkem ALIAS openpqc_mlkem)
 
 # GPU backend: batched ML-KEM on any SYCL device (see sycl/openpqc_mlkem_sycl.h)
 if(OPENPQC_HAVE_SYCL)
-    _openpqc_sycl_backend(openpqc_mlkem_sycl sycl/mlkem_sycl.cpp)   # top-level CMakeLists.txt
+    # OPENPQC_PERF_EXPERIMENTS: the backend also holds its launch variants (opqc_sycl_mlkem_set_experiment)
+    set(_openpqc_mlkem_sycl_definitions "")
+    if(OPENPQC_PERF_EXPERIMENTS)
+        set(_openpqc_mlkem_sycl_definitions OPENPQC_MLKEM_SYCL_EXPERIMENTS)
+    endif()
+    _openpqc_sycl_backend(openpqc_mlkem_sycl sycl/mlkem_sycl.cpp   # top-level CMakeLists.txt
+                          DEFINITIONS ${_openpqc_mlkem_sycl_definitions})
     add_library(openpqc::mlkem_sycl ALIAS openpqc_mlkem_sycl)
     target_link_libraries(openpqc_mlkem_sycl PUBLIC openpqc_core openpqc_core_sycl)
     # KeyGen with the pair-wise consistency test of FIPS 140-3 (FIPS 203, Section 7.1, item 4; sycl/mlkem_sycl.cpp)

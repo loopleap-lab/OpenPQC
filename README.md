@@ -154,7 +154,7 @@ chosen at run time, the GPU API, and the installed package (`find_package`, pkg-
 | [bench/](bench/README.md)                     | CPU/GPU benchmarks, plotting tools, and the [HiPerGator results](bench/hipergator/README.md)        |
 | [docs/](docs/README.md)                       | Building, security notes, the FIPS 140-3 mode, the GPU design and its measurements, primitives      |
 | [reference/](reference/README.md)             | Vendored upstream implementations, unmodified, and their provenance: test oracles and CPU baselines |
-| [scripts/](scripts/), [cmake/](cmake/)        | Scripts that refresh the vendored references and check the documentation; build helpers             |
+| [scripts/](scripts/), [cmake/](cmake/)        | Scripts that refresh the vendored references, check the documentation and the compiled GPU kernels; build helpers |
 | [SECURITY.md](SECURITY.md)                    | Reporting a vulnerability, tested configurations, maturity, known issues                            |
 
 ## Build options

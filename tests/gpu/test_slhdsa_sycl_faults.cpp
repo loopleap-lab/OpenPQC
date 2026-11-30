@@ -54,6 +54,14 @@
 //              pair only (the second is never written), and the same in chunk 2, a middle chunk. Each:
 //              OPENPQC_ERR_PCT, pk and sk of all 5 pairs zero, nothing of the test left in the workspace, and the
 //              context has not failed (the next call gives the CPU's keys)
+// In a build with OPENPQC_PERF_EXPERIMENTS, which compiles the backend with the variants of Verify, the four cases
+// at the top run on each of the four: the library's launches and the three variants. A variant with Verify's own
+// launch size holds some 40 to 120 signatures in a launch of a context of max_batch 2: its cases verify two such
+// launches and one signature more, the oracle's five in turn (Fixture), so that "chunk" above reads "launch". The
+// launch that a variant's stage shapes itself goes through Core's launch_kernel, renamed and counted as the others.
+// With the self-test of create:
+//   kernels    the kernels that keypair_derand, sign_derand and verify launch on every variant are all among those
+//              that create's self-test launched (a kernel: the type of its function)
 // test_slhdsa_sycl_faults_nopct compiles the backend without a definition of the test's own, as the library is
 // built: in an ordinary build with neither test, and it runs the cases above them and says by name that the
 // others do not apply (create there launches no kernel, and leaves the workspace zero); in FIPS 140-3 mode with
@@ -87,8 +95,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <typeinfo>
 #include <vector>
 
 // Every header that defines or uses the launch helpers is included before they are renamed below
@@ -119,7 +130,10 @@ struct Launches {
     static inline long skip_at = 0;
     static inline long shrink_at = 0;
     static inline long throw_at = 0;
+    static inline std::set<std::string> kernels;   // the kernels launched or left out since the test cleared it
     static void reset() { count = skip_from = skip_at = shrink_at = throw_at = 0; }
+    template <class Kernel>
+    static void note() { kernels.insert(typeid(Kernel).name()); }
     static bool admit(std::size_t& n) {
         ++count;
         if (throw_at > 0 && count == throw_at) throw std::runtime_error("injected: the runtime refuses a launch");
@@ -132,12 +146,30 @@ struct Launches {
 
 template <unsigned GroupSize = 128, class F>
 void counted_for_each_item(sycl::queue& q, std::size_t n, F f) {
+    Launches::note<F>();
     if (Launches::admit(n)) for_each_item<GroupSize>(q, n, f);
 }
 
 template <class Word, unsigned TeamSize, unsigned TeamsPerGroup, class F>
 void counted_for_each_team(sycl::queue& q, std::size_t n, std::size_t local_words, F f) {
+    Launches::note<F>();
     if (Launches::admit(n)) for_each_team<Word, TeamSize, TeamsPerGroup>(q, n, local_words, f);
+}
+
+// The launches that the variants' stages shape themselves (Verify's teams of a size chosen at run time): counted,
+// left out and thrown as the others; there is no one operation to run them without (shrink_at)
+template <class Kernel>
+void counted_launch_kernel(sycl::queue& q, std::size_t work_items, std::size_t group, Kernel kernel) {
+    std::size_t none = 0;
+    Launches::note<Kernel>();
+    if (Launches::admit(none)) launch_kernel(q, work_items, group, kernel);
+}
+
+template <class CommandGroup>
+void counted_launch_command_group(sycl::queue& q, CommandGroup command_group) {
+    std::size_t none = 0;
+    Launches::note<CommandGroup>();
+    if (Launches::admit(none)) launch_command_group(q, command_group);
 }
 
 } // namespace openpqc::gpu
@@ -196,9 +228,13 @@ void counted_for_each_team(sycl::queue& q, std::size_t n, std::size_t local_word
 #endif
 #define for_each_item counted_for_each_item
 #define for_each_team counted_for_each_team
+#define launch_kernel counted_launch_kernel
+#define launch_command_group counted_launch_command_group
 #include "SLH/DSA/sycl/slhdsa_sycl.cpp"
 #undef for_each_item
 #undef for_each_team
+#undef launch_kernel
+#undef launch_command_group
 
 #include "SLH/DSA/openpqc_slhdsa.h"
 #include "openpqc/testing.h"
@@ -222,7 +258,10 @@ int failures = 0;
 constexpr std::int32_t INVALID = OPENPQC_ERR_INVALID_SIGNATURE;
 constexpr std::int32_t UNTOUCHED = 0x5A5A5A5A;   // a host buffer that no copy reached
 constexpr std::size_t OPS = 5, BATCH = 2, CHUNKS = 3, PH_BYTES = 32;   // PH: SHA2-256
-constexpr std::size_t STATUS_BYTES = OPS * sizeof(std::int32_t);
+// The variant of Verify that Fixture gives its context: 0, the library's launches, or, in a build with
+// OPENPQC_PERF_EXPERIMENTS, 1 to 3 (slhdsa_sycl.cpp, experiment: 1 Verify's own launch size, 2 a team of
+// work-items per signature)
+unsigned VARIANT = 0;
 
 // The CPU library of one set
 struct Cpu {
@@ -330,51 +369,87 @@ bool all_zero(const Bytes& b, std::size_t from = 0, std::size_t to = SIZE_MAX) {
                        [](std::uint8_t v) { return v == 0; });
 }
 
+// The entries, or for more than eight how many there are of each value (the checks compare every entry)
 std::string show(const Status& s) {
+    const auto text = [](std::int32_t v) { return v == UNTOUCHED ? std::string("-") : std::to_string(v); };
     std::string r;
-    for (const std::int32_t v : s)
-        r += (r.empty() ? "" : " ") + (v == UNTOUCHED ? std::string("-") : std::to_string(v));
+    if (s.size() <= 8) {
+        for (const std::int32_t v : s) r += (r.empty() ? "" : " ") + text(v);
+    } else {
+        Status values = s;
+        std::sort(values.begin(), values.end(), std::greater<>());
+        for (std::size_t i = 0; i < values.size();) {
+            std::size_t same = 1;
+            while (i + same < values.size() && values[i + same] == values[i]) same++;
+            r += (r.empty() ? "" : ", ") + std::to_string(same) + " x " + text(values[i]);
+            i += same;
+        }
+    }
     return "[" + r + "]";
 }
 
-// A context of the set (max_batch 2) on the device, with the batch in device memory
+// A context of the set (max_batch 2) on the device, on the variant that the cases run on (VARIANT), with the batch
+// in device memory: `ops` signatures, the oracle's five in turn, which a verification call takes in CHUNKS
+// launches of `launch`, `launch` and 1. The library's launches hold max_batch signatures (ops = 5, the oracle's);
+// a variant with Verify's own launch size holds as many as its sections have room for in the workspace, and its
+// call is that much larger, so that it has three launches too.
 struct Fixture {
     opqc_sycl_slhdsa* ctx = nullptr;
     std::uint8_t *sig = nullptr, *pk = nullptr, *msg = nullptr, *ph = nullptr, *sk = nullptr, *seeds = nullptr;
     std::uint8_t *out_sig = nullptr, *out_pk = nullptr, *out_sk = nullptr;
     std::uint64_t* offsets = nullptr;
     std::int32_t* status = nullptr;
+    std::size_t launch = BATCH, ops = OPS;
     const Oracle& o;
 
     Fixture(int device, const Oracle& oracle) : o(oracle) {
         const Cpu& c = *o.cpu;
         CHECK(opqc_sycl_slhdsa_create(&ctx, c.id, BATCH, device) == 0);
         if (!ctx) return;
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+        CHECK(opqc_sycl_slhdsa_set_experiment(ctx, VARIANT) == 0);
+        launch = opqc_sycl_slhdsa_verify_batch(ctx);
+        CHECK(launch >= BATCH && ((VARIANT & 1) != 0) == (launch > BATCH));
+        ops = (CHUNKS - 1) * launch + 1;
+#endif
         const auto alloc = [&](std::size_t bytes) {
             return static_cast<std::uint8_t*>(opqc_sycl_slhdsa_malloc(ctx, bytes));
         };
-        sig = alloc(o.sigs.size());
-        pk = alloc(o.pks.size());
-        msg = alloc(o.msgs.size());
-        ph = alloc(o.phs.size());
-        sk = alloc(OPS * c.sk);
-        seeds = alloc(OPS * c.seed);
-        out_sig = alloc(OPS * c.sig);
-        out_pk = alloc(OPS * c.pk);
-        out_sk = alloc(OPS * c.sk);
-        offsets = static_cast<std::uint64_t*>(opqc_sycl_slhdsa_malloc(ctx, 8 * o.offsets.size()));
-        status = static_cast<std::int32_t*>(opqc_sycl_slhdsa_malloc(ctx, STATUS_BYTES));
+        sig = alloc(ops * c.sig);
+        pk = alloc(ops * c.pk);
+        msg = alloc(ops * o.msg.size());
+        ph = alloc(ops * PH_BYTES);
+        sk = alloc(ops * c.sk);
+        seeds = alloc(ops * c.seed);
+        out_sig = alloc(ops * c.sig);
+        out_pk = alloc(ops * c.pk);
+        out_sk = alloc(ops * c.sk);
+        offsets = static_cast<std::uint64_t*>(opqc_sycl_slhdsa_malloc(ctx, 8 * (ops + 1)));
+        status = static_cast<std::int32_t*>(opqc_sycl_slhdsa_malloc(ctx, status_bytes()));
         CHECK(sig && pk && msg && ph && sk && seeds && out_sig && out_pk && out_sk && offsets && status);
         if (!(sig && pk && msg && ph && sk && seeds && out_sig && out_pk && out_sk && offsets && status)) return;
-        Bytes sks, seeds_host(OPS * c.seed, 0x33);
-        for (std::size_t i = 0; i < OPS; i++) sks.insert(sks.end(), o.sk.begin(), o.sk.end());
-        CHECK(opqc_sycl_slhdsa_memcpy(ctx, sig, o.sigs.data(), o.sigs.size()) == 0);
-        CHECK(opqc_sycl_slhdsa_memcpy(ctx, pk, o.pks.data(), o.pks.size()) == 0);
-        CHECK(opqc_sycl_slhdsa_memcpy(ctx, msg, o.msgs.data(), o.msgs.size()) == 0);
-        CHECK(opqc_sycl_slhdsa_memcpy(ctx, ph, o.phs.data(), o.phs.size()) == 0);
+        Bytes sigs, pks, msgs, phs, sks, seeds_host(ops * c.seed, 0x33);
+        std::vector<std::uint64_t> offs;
+        const auto part = [](Bytes& to, const Bytes& from, std::size_t i, std::size_t size) {
+            to.insert(to.end(), from.begin() + static_cast<std::ptrdiff_t>(i * size),
+                      from.begin() + static_cast<std::ptrdiff_t>((i + 1) * size));
+        };
+        for (std::size_t i = 0; i < ops; i++) {   // operation i: the oracle's operation i mod OPS
+            part(sigs, o.sigs, i % OPS, c.sig);
+            part(pks, o.pks, i % OPS, c.pk);
+            part(msgs, o.msgs, i % OPS, o.msg.size());
+            part(phs, o.phs, i % OPS, PH_BYTES);
+            sks.insert(sks.end(), o.sk.begin(), o.sk.end());
+            offs.push_back(i * o.msg.size());
+        }
+        offs.push_back(ops * o.msg.size());
+        CHECK(opqc_sycl_slhdsa_memcpy(ctx, sig, sigs.data(), sigs.size()) == 0);
+        CHECK(opqc_sycl_slhdsa_memcpy(ctx, pk, pks.data(), pks.size()) == 0);
+        CHECK(opqc_sycl_slhdsa_memcpy(ctx, msg, msgs.data(), msgs.size()) == 0);
+        CHECK(opqc_sycl_slhdsa_memcpy(ctx, ph, phs.data(), phs.size()) == 0);
         CHECK(opqc_sycl_slhdsa_memcpy(ctx, sk, sks.data(), sks.size()) == 0);
         CHECK(opqc_sycl_slhdsa_memcpy(ctx, seeds, seeds_host.data(), seeds_host.size()) == 0);
-        CHECK(opqc_sycl_slhdsa_memcpy(ctx, offsets, o.offsets.data(), 8 * o.offsets.size()) == 0);
+        CHECK(opqc_sycl_slhdsa_memcpy(ctx, offsets, offs.data(), 8 * offs.size()) == 0);
     }
     ~Fixture() {
         for (void* p : {static_cast<void*>(sig), static_cast<void*>(pk), static_cast<void*>(msg),
@@ -387,24 +462,37 @@ struct Fixture {
     Fixture(const Fixture&) = delete;
     Fixture& operator=(const Fixture&) = delete;
     bool usable() const { return ctx && status; }
+    std::size_t status_bytes() const { return ops * sizeof(std::int32_t); }
 
+    // the CPU's verdicts on the ops signatures; and what status holds when only the first launch ran: its
+    // verdicts, and "invalid" for every signature that no kernel decided
+    Status verdicts() const {
+        Status v(ops);
+        for (std::size_t i = 0; i < ops; i++) v[i] = o.verdicts[i % OPS];
+        return v;
+    }
+    Status first_launch() const {
+        Status v = verdicts();
+        for (std::size_t i = launch; i < ops; i++) v[i] = INVALID;
+        return v;
+    }
     int verify(const Bytes& ctxstr) {
-        return opqc_sycl_slhdsa_verify(ctx, sig, msg, offsets, ctxstr.data(), ctxstr.size(), pk, status, OPS);
+        return opqc_sycl_slhdsa_verify(ctx, sig, msg, offsets, ctxstr.data(), ctxstr.size(), pk, status, ops);
     }
     // status set to v with a raw copy (also on a failed context)
     void put_status(std::int32_t v) {
-        const Status s(OPS, v);
-        CHECK(raw_copy(ctx, status, s.data(), STATUS_BYTES));
+        const Status s(ops, v);
+        CHECK(raw_copy(ctx, status, s.data(), status_bytes()));
     }
     // status through the backend's memcpy into a buffer that held UNTOUCHED
     int get_status(Status& s) {
-        s.assign(OPS, UNTOUCHED);
-        return opqc_sycl_slhdsa_memcpy(ctx, s.data(), status, STATUS_BYTES);
+        s.assign(ops, UNTOUCHED);
+        return opqc_sycl_slhdsa_memcpy(ctx, s.data(), status, status_bytes());
     }
     // status with a raw copy (also on a failed context)
     Status raw_status() {
-        Status s(OPS, UNTOUCHED);
-        CHECK(raw_copy(ctx, s.data(), status, STATUS_BYTES));
+        Status s(ops, UNTOUCHED);
+        CHECK(raw_copy(ctx, s.data(), status, status_bytes()));
         return s;
     }
     // the whole workspace with a raw copy
@@ -423,14 +511,14 @@ struct Fixture {
 // status behind it. (The sync before the free only keeps a library that does leave one from writing into freed
 // memory.)
 std::string at_return(Fixture& f, const Bytes& ctxstr, int expect, const char* what) {
-    auto* hs = static_cast<std::int32_t*>(opqc_sycl_slhdsa_malloc_host(f.ctx, STATUS_BYTES));
+    auto* hs = static_cast<std::int32_t*>(opqc_sycl_slhdsa_malloc_host(f.ctx, f.status_bytes()));
     CHECK(hs != nullptr);
     if (!hs) return std::string(what) + ": no page-locked memory";
-    std::fill(hs, hs + OPS, 0);
+    std::fill(hs, hs + f.ops, 0);
     const int rc =
-            opqc_sycl_slhdsa_verify(f.ctx, f.sig, f.msg, f.offsets, ctxstr.data(), ctxstr.size(), f.pk, hs, OPS);
-    const Status seen(hs, hs + OPS);
-    CHECK(rc == expect && seen == Status(OPS, INVALID));
+            opqc_sycl_slhdsa_verify(f.ctx, f.sig, f.msg, f.offsets, ctxstr.data(), ctxstr.size(), f.pk, hs, f.ops);
+    const Status seen(hs, hs + f.ops);
+    CHECK(rc == expect && seen == Status(f.ops, INVALID));
     const int synced = opqc_sycl_slhdsa_sync(f.ctx);   // a refused call leaves the context usable, a failed one not
     CHECK(synced == (expect == -1 ? 0 : -2));
     opqc_sycl_slhdsa_free(f.ctx, hs);
@@ -457,7 +545,7 @@ void control(int device, const Oracle& o, long& per_chunk) {
     Status st;
     const int mrc = f.get_status(st);
     CHECK(rc == 0 && src == 0 && mrc == 0);
-    CHECK(st == o.verdicts);
+    CHECK(st == f.verdicts());
     CHECK(launches > 0 && launches % static_cast<long>(CHUNKS) == 0);
     per_chunk = launches / static_cast<long>(CHUNKS);
     // every section that verification uses is zeroized after every chunk; the context string stays (put_context)
@@ -465,7 +553,8 @@ void control(int device, const Oracle& o, long& per_chunk) {
     const bool zero = all_zero(w, 0, f.head()) && all_zero(w, f.head() + openpqc::gpu::MAX_HEAD_BYTES);
     CHECK(zero);
     report(device, o, "control", before,
-           "rc " + std::to_string(rc) + ", sync " + std::to_string(src) + ", memcpy " + std::to_string(mrc) +
+           std::to_string(f.ops) + " signatures in launches of " + std::to_string(f.launch) + ": rc " +
+                   std::to_string(rc) + ", sync " + std::to_string(src) + ", memcpy " + std::to_string(mrc) +
                    ", status " + show(st) + ", " + std::to_string(launches) + " launches, workspace " +
                    (zero ? "zero" : "NOT zero") + " outside the context string; " +
                    at_return(f, Bytes(256, 1), -1, "refused call (|ctx| = 256)"));
@@ -486,7 +575,7 @@ void never_run(int device, const Oracle& o) {
     Status st;
     const int mrc = f.get_status(st);
     CHECK(rc == 0 && src == 0 && mrc == 0);
-    CHECK(st == Status(OPS, INVALID));
+    CHECK(st == Status(f.ops, INVALID));
     report(device, o, "never run", before,
            std::to_string(left_out) + " launches left out; rc " + std::to_string(rc) + ", sync " +
                    std::to_string(src) + ", memcpy " + std::to_string(mrc) + ", status " + show(st));
@@ -508,8 +597,8 @@ void fault(int device, const Oracle& o, long per_chunk) {
     const int src = opqc_sycl_slhdsa_sync(f.ctx);
     const Status device_st = f.raw_status();
     CHECK(rc == 0 && mrc == -2 && src == -2);
-    CHECK(device_st == o.verdicts);                                       // 0, 0 decided; no stale 0 for 2-4
-    CHECK(st == o.verdicts || st == Status(OPS, UNTOUCHED));               // a copy that was made has the same
+    CHECK(device_st == f.first_launch());   // the first launch's are decided; no stale 0 for the others
+    CHECK(st == f.first_launch() || st == Status(f.ops, UNTOUCHED));   // a copy that was made has the same
     const Bytes w_failed = f.workspace();
     CHECK(all_zero(w_failed));
     std::string detail = "rc " + std::to_string(rc) + ", memcpy " + std::to_string(mrc) + " " + show(st) + ", sync " +
@@ -523,24 +612,24 @@ void fault(int device, const Oracle& o, long per_chunk) {
     const std::string text = "not in the workspace";
     const Bytes marker(text.begin(), text.end());
     Bytes pageable_msg = o.msgs;
-    Status pageable_status(OPS, UNTOUCHED);
+    Status pageable_status(f.ops, UNTOUCHED);
     f.put_status(0);
     Launches::reset();
     const int calls[] = {
             opqc_sycl_slhdsa_sign_derand(f.ctx, f.out_sig, pageable_msg.data(), f.offsets, marker.data(), marker.size(),
-                                         nullptr, f.sk, OPS),
+                                         nullptr, f.sk, f.ops),
             opqc_sycl_slhdsa_verify(f.ctx, f.sig, f.msg, f.offsets, marker.data(), marker.size(), f.pk,
-                                    pageable_status.data(), OPS),
+                                    pageable_status.data(), f.ops),
             f.verify(marker),
             opqc_sycl_slhdsa_prehash_verify(f.ctx, f.sig, f.ph, marker.data(), marker.size(),
-                                            OPENPQC_PREHASH_SHA2_256, f.pk, f.status, OPS),
+                                            OPENPQC_PREHASH_SHA2_256, f.pk, f.status, f.ops),
             opqc_sycl_slhdsa_sign_derand(f.ctx, f.out_sig, f.msg, f.offsets, marker.data(), marker.size(), nullptr,
-                                         f.sk, OPS),
+                                         f.sk, f.ops),
             opqc_sycl_slhdsa_prehash_sign_derand(f.ctx, f.out_sig, f.ph, marker.data(), marker.size(),
-                                                 OPENPQC_PREHASH_SHA2_256, nullptr, f.sk, OPS),
-            opqc_sycl_slhdsa_sign(f.ctx, f.out_sig, f.msg, f.offsets, marker.data(), marker.size(), f.sk, OPS),
-            opqc_sycl_slhdsa_keypair_derand(f.ctx, f.out_pk, f.out_sk, f.seeds, OPS),
-            opqc_sycl_slhdsa_keypair(f.ctx, f.out_pk, f.out_sk, OPS),
+                                                 OPENPQC_PREHASH_SHA2_256, nullptr, f.sk, f.ops),
+            opqc_sycl_slhdsa_sign(f.ctx, f.out_sig, f.msg, f.offsets, marker.data(), marker.size(), f.sk, f.ops),
+            opqc_sycl_slhdsa_keypair_derand(f.ctx, f.out_pk, f.out_sk, f.seeds, f.ops),
+            opqc_sycl_slhdsa_keypair(f.ctx, f.out_pk, f.out_sk, f.ops),
     };
     const long launched = Launches::count;
     bool all_failed = true;
@@ -548,19 +637,19 @@ void fault(int device, const Oracle& o, long per_chunk) {
     CHECK(all_failed);
     CHECK(launched == 0);
     const bool pageable_closed =
-            pageable_status == Status(OPS, UNTOUCHED) || pageable_status == Status(OPS, INVALID);
+            pageable_status == Status(f.ops, UNTOUCHED) || pageable_status == Status(f.ops, INVALID);
     CHECK(pageable_closed);
     const std::string returned = at_return(f, marker, -2, "a call on the failed context");
     const Status after = f.raw_status();
-    CHECK(after == Status(OPS, INVALID));
+    CHECK(after == Status(f.ops, INVALID));
     const Bytes w_later = f.workspace();
     const bool head_zero = all_zero(w_later, f.head(), f.head() + openpqc::gpu::MAX_HEAD_BYTES);
     CHECK(head_zero);
     CHECK(all_zero(w_later));
     Status st2;
-    const int mrc2 = f.get_status(st2), mrc3 = opqc_sycl_slhdsa_memcpy_async(f.ctx, st2.data(), f.status, STATUS_BYTES);
-    const int null1 = opqc_sycl_slhdsa_memcpy(f.ctx, nullptr, f.status, STATUS_BYTES);
-    const int null2 = opqc_sycl_slhdsa_memcpy(f.ctx, st2.data(), nullptr, STATUS_BYTES);
+    const int mrc2 = f.get_status(st2), mrc3 = opqc_sycl_slhdsa_memcpy_async(f.ctx, st2.data(), f.status, f.status_bytes());
+    const int null1 = opqc_sycl_slhdsa_memcpy(f.ctx, nullptr, f.status, f.status_bytes());
+    const int null2 = opqc_sycl_slhdsa_memcpy(f.ctx, st2.data(), nullptr, f.status_bytes());
     const int src2 = opqc_sycl_slhdsa_sync(f.ctx);
     CHECK(mrc2 == -2 && mrc3 == -2 && null1 == -1 && null2 == -1 && src2 == -2);
     detail += "; then " + std::to_string(sizeof calls / sizeof calls[0]) + " calls " +
@@ -592,8 +681,8 @@ void thrown(int device, const Oracle& o, long per_chunk) {
     const int rc2 = f.verify(o.ctxstr);
     const long launched = Launches::count;
     CHECK(rc == -2 && mrc == -2 && src == -2 && rc2 == -2 && launched == 0);
-    CHECK(device_st == Status(OPS, INVALID));
-    CHECK(st == Status(OPS, INVALID) || st == Status(OPS, UNTOUCHED));
+    CHECK(device_st == Status(f.ops, INVALID));
+    CHECK(st == Status(f.ops, INVALID) || st == Status(f.ops, UNTOUCHED));
     CHECK(all_zero(w));
     report(device, o, "throw", before,
            "rc " + std::to_string(rc) + ", memcpy " + std::to_string(mrc) + " " + show(st) + ", sync " +
@@ -751,6 +840,53 @@ void create_self_test(int device, const Oracle& o) {
                    (zero ? "zero" : "NOT zero") + "; with one launch left out: OPENPQC_ERR_SELF_TEST and no context " +
                    std::to_string(refused) + " of " + std::to_string(launched) + " times" +
                    (other.empty() ? "" : " (otherwise:" + other + ")"));
+}
+
+// The self-test of create runs every kernel that a call of the context can launch: the kernels of keypair_derand
+// and sign_derand of one operation and of verify of a whole call, on each of `variants` variants of Verify, must
+// all be among those that create launched. A kernel is known by the type of its function, as the counted
+// launches see it. The count of the pairs that pass KeyGen's pair-wise consistency test is that test's own
+// kernel, not one of an operation: create's self-test makes its key pair without the test.
+void self_test_kernels(int device, const Oracle& o, unsigned variants) {
+    const int before = failures;
+    const Cpu& c = *o.cpu;
+    opqc_sycl_slhdsa* probe = nullptr;
+    Launches::reset();
+    Launches::kernels.clear();
+    CHECK(opqc_sycl_slhdsa_create(&probe, c.id, BATCH, device) == 0);
+    opqc_sycl_slhdsa_destroy(probe);
+    const std::set<std::string> tested = Launches::kernels;
+    std::set<std::string> launched;
+    std::size_t untested = 0, of_the_pct = 0;
+    for (unsigned v = 0; v < variants; v++) {
+        VARIANT = v;
+        Fixture f(device, o);
+        if (!f.usable()) continue;
+        Launches::reset();
+        Launches::kernels.clear();
+        CHECK(opqc_sycl_slhdsa_keypair_derand(f.ctx, f.out_pk, f.out_sk, f.seeds, 1) == 0);
+        CHECK(opqc_sycl_slhdsa_sign_derand(f.ctx, f.out_sig, f.msg, f.offsets, o.ctxstr.data(), o.ctxstr.size(),
+                                           nullptr, f.sk, 1) == 0);
+        CHECK(f.verify(o.ctxstr) == 0 && opqc_sycl_slhdsa_sync(f.ctx) == 0);
+        for (const std::string& k : Launches::kernels) {
+            if (k.find("keygen_pct") != std::string::npos) {
+                of_the_pct++;
+                continue;
+            }
+            const bool first = launched.insert(k).second;
+            if (first && tested.count(k) == 0 && untested++ < 8)
+                std::fprintf(stderr, "variant %u: a kernel that create's self-test did not launch: %s\n", v, k.c_str());
+        }
+    }
+    VARIANT = 0;
+    Launches::reset();
+    Launches::kernels.clear();
+    CHECK(!tested.empty() && !launched.empty() && untested == 0);
+    report(device, o, "kernels", before,
+           "create's self-test launched " + std::to_string(tested.size()) + " kernels; KeyGen, signing and "
+                   "verification on " + std::to_string(variants) + " variant(s) launched " +
+                   std::to_string(launched.size()) + ", of which the self-test had not run " +
+                   std::to_string(untested) + (of_the_pct ? " (the count of KeyGen's pair-wise consistency test apart)" : ""));
 }
 #endif // OPQC_SLHDSA_SYCL_SELF_TEST
 
@@ -1027,17 +1163,31 @@ int main(int argc, char** argv) {
 #else
     std::printf("answers: " TEST_ABSENT ": this build of the backend has no self-test of create\n");
 #endif
+#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
+    constexpr unsigned VARIANTS = 4;   // the library's launches and the backend's three variants of Verify
+#else
+    constexpr unsigned VARIANTS = 1;
+#endif
     for (const Cpu& c : sets) {
         const Oracle o = make_oracle(c);
         for (const int d : devices) {
-            long per_chunk = 0;
-            control(d, o, per_chunk);
-            if (per_chunk <= 0) continue;
-            never_run(d, o);
-            fault(d, o, per_chunk);
-            thrown(d, o, per_chunk);
+            bool ran = true;
+            for (unsigned v = 0; v < VARIANTS && ran; v++) {
+                VARIANT = v;
+                if (VARIANTS > 1) std::printf(" device %d %s: Verify's variant %u (0: the library's launches)\n", d, c.name, v);
+                long per_chunk = 0;
+                control(d, o, per_chunk);
+                ran = per_chunk > 0;
+                if (!ran) break;
+                never_run(d, o);
+                fault(d, o, per_chunk);
+                thrown(d, o, per_chunk);
+            }
+            VARIANT = 0;
+            if (!ran) continue;
 #if OPQC_SLHDSA_SYCL_SELF_TEST
             create_self_test(d, o);
+            self_test_kernels(d, o, VARIANTS);
 #else
             create_without_self_test(d, o);
 #endif

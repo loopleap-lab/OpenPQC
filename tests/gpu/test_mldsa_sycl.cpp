@@ -88,6 +88,9 @@
 #include "ML/DSA/scheme/mldsa_internal.hpp"
 #include "ML/DSA/sycl/mldsa_sycl_self_test.hpp"
 #include "ML/DSA/sycl/openpqc_mldsa_sycl.h"
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+#include "test_experiment.hpp"
+#endif
 
 // Whether the library's create runs the known-answer self-test: in FIPS 140-3 mode, and in a build that gives
 // every object (this test's too) the developer definition OPENPQC_MLDSA_SYCL_CREATE_SELF_TEST
@@ -1014,6 +1017,12 @@ int sticky(int device) {
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)   // the tests mldsa_sycl_variant<N>: every context on that variant
+    if (!openpqc_test::start_on_experiment("OPENPQC_MLDSA_SYCL_EXPERIMENT", "openpqc_mldsa_sycl",
+                                           opqc_sycl_mldsa_testing_set_initial_experiment,
+                                           opqc_sycl_mldsa_testing_set_any_device))
+        return 1;
+#endif
     if (argc > 1 && std::strcmp(argv[1], "self-test-values") == 0) return print_self_test_values();
     const bool sticky_mode = argc > 1 && std::strcmp(argv[1], "sticky") == 0;
     const int count = opqc_sycl_device_count();
