@@ -78,7 +78,7 @@
 // Usage: test_slhdsa_sycl_faults[_nopct] [devices: all (default) or indices, e.g. 2 or 0,3]
 //        test_slhdsa_sycl_faults sticky [device: the first NVIDIA device (default) or an index]
 //        test_slhdsa_sycl_faults self-test-values: the self-test's answers from the CPU library, in the form of
-//        slhdsa_sycl.cpp (for a change of its inputs)
+//        SLH/DSA/sycl/self_test.hpp (for a change of its inputs)
 //        test_slhdsa_sycl_faults[_nopct] layout: the workspace bytes of this build of the backend, for all twelve
 //        sets and the max_batch values of test_gpu_layout.c (no device; test gpu_layout compares them with the
 //        GPU library's); in FIPS 140-3 mode it fails if the backend lacks either test
@@ -259,7 +259,7 @@ constexpr std::int32_t INVALID = OPENPQC_ERR_INVALID_SIGNATURE;
 constexpr std::int32_t UNTOUCHED = 0x5A5A5A5A;   // a host buffer that no copy reached
 constexpr std::size_t OPS = 5, BATCH = 2, CHUNKS = 3, PH_BYTES = 32;   // PH: SHA2-256
 // The variant of Verify that Fixture gives its context: 0, the library's launches, or, in a build with
-// OPENPQC_PERF_EXPERIMENTS, 1 to 3 (slhdsa_sycl.cpp, experiment: 1 Verify's own launch size, 2 a team of
+// OPENPQC_PERF_EXPERIMENTS, 1 to 3 (SLH/DSA/sycl/experiments.hpp: 1 Verify's own launch size, 2 a team of
 // work-items per signature)
 unsigned VARIANT = 0;
 
@@ -741,7 +741,7 @@ int sticky(int device) {
 long keygen_launches(const Cpu& c) { return std::strncmp(c.name, "sha2", 4) == 0 ? 5 : 4; }
 
 #if OPQC_SLHDSA_SYCL_SELF_TEST
-// The self-test's answers for one set from the CPU library (slhdsa_sycl.cpp, self_test): the SHA3-256 hashes of
+// The self-test's answers for one set from the CPU library (SLH/DSA/sycl/self_test.hpp): the SHA3-256 hashes of
 // pk, sk and the deterministic signature; false if the CPU library refuses, or if the tampered copy verifies
 using Hash = std::array<std::uint8_t, 32>;
 bool cpu_answers(const Cpu& c, Hash& pk_hash, Hash& sk_hash, Hash& sig_hash) {
@@ -763,7 +763,7 @@ bool cpu_answers(const Cpu& c, Hash& pk_hash, Hash& sk_hash, Hash& sig_hash) {
     return ok;
 }
 
-// The self-test's answers in slhdsa_sycl.cpp against the CPU library's, for all twelve sets
+// The answers of SLH/DSA/sycl/self_test.hpp against the CPU library's, for all twelve sets
 void answers() {
     const int before = failures;
     std::size_t same = 0;
@@ -778,7 +778,7 @@ void answers() {
     std::printf("answers %s: %zu of 12 sets equal to the CPU library's\n", failures == before ? "ok" : "FAILED", same);
 }
 
-// "self-test-values": the answers in the form of slhdsa_sycl.cpp
+// "self-test-values": the answers in the form of SLH/DSA/sycl/self_test.hpp
 int self_test_values() {
     const auto row = [](const char* label, const Hash& h) {
         std::printf("         /* SHA3-256(%s) */ {", label);

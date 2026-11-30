@@ -25,7 +25,12 @@ lines. The GPU backend is built from the same math core.
 | [`openpqc_slhdsa.h`](openpqc_slhdsa.h), [`slhdsa.cpp`](slhdsa.cpp) | C API | The functions applications call, for the twelve parameter sets, and their implementation |
 | [`slhdsa.hpp`](slhdsa.hpp) | C++ API | The C++ API over the C API; sizes are part of the types |
 | [`slhdsa_testing.cpp`](slhdsa_testing.cpp) | Testing, C | The testing interfaces of `openpqc/testing.h` (§9), in `OpenPQC::testing` only |
-| [`sycl/openpqc_slhdsa_sycl.h`](sycl/openpqc_slhdsa_sycl.h), [`sycl/slhdsa_sycl.cpp`](sycl/slhdsa_sycl.cpp) | GPU backend, SYCL 2020 | Batched KeyGen, Sign and Verify on GPUs and other SYCL devices, for all twelve sets, from the same math core, under the GPU API (`openpqc/sycl.h`); the header is internal |
+| [`sycl/openpqc_slhdsa_sycl.h`](sycl/openpqc_slhdsa_sycl.h), [`sycl/slhdsa_sycl.cpp`](sycl/slhdsa_sycl.cpp) | GPU backend, SYCL 2020 | Batched SLH-DSA on SYCL devices, for all twelve sets, under the GPU API (`openpqc/sycl.h`): the internal header, and the translation unit with the host side and the C API |
+| [`sycl/slhdsa_internal.hpp`](sycl/slhdsa_internal.hpp) | GPU backend, SYCL 2020 | Algorithms 18 to 20 as sequences of stages: where to start reading the device code |
+| [`sycl/wots.hpp`](sycl/wots.hpp), [`sycl/xmss.hpp`](sycl/xmss.hpp), [`sycl/hypertree.hpp`](sycl/hypertree.hpp), [`sycl/fors.hpp`](sycl/fors.hpp) | GPU backend, SYCL 2020 | The stages of Sections 5 to 8: WOTS+, XMSS with the tree stage, the hypertree's verification, FORS |
+| [`sycl/crypto_functions.hpp`](sycl/crypto_functions.hpp), [`sycl/address.hpp`](sycl/address.hpp) | GPU backend, SYCL 2020 | The hash functions of Section 11 with PRF_msg and H_msg; ADRS, n-byte values, keys and positions in the hypertree |
+| [`sycl/workspace.hpp`](sycl/workspace.hpp), [`sycl/pct.hpp`](sycl/pct.hpp) | GPU backend, SYCL 2020 | The device workspace, the sections each operation uses and the shape of the launches; KeyGen's pair-wise consistency test |
+| [`sycl/experiments.hpp`](sycl/experiments.hpp), [`sycl/self_test.hpp`](sycl/self_test.hpp) | GPU backend, SYCL 2020 | The variants of Verify of builds with `OPENPQC_PERF_EXPERIMENTS` ([Experiments](#experiments)); the inputs and known answers of create's self-test |
 | [`CMakeLists.txt`](CMakeLists.txt) | Build | The library's objects, the testing interfaces' objects, the test libraries and the GPU backend ([Build](#build)) |
 
 The math core and the scheme layer are header-only. SHA-256 and SHA-512 (with the word-level compression that the CPU
@@ -313,6 +318,13 @@ paragraph "FIPS 140-3 mode"; in short:
   whose generator the program gives.
 
 ## GPU backend (`sycl/`)
+
+**Reading the device code.** The backend is one translation unit, `sycl/slhdsa_sycl.cpp`, which holds the host
+side and the C API and includes the device code in parts named after the scheme layer's files. Start with
+`sycl/slhdsa_internal.hpp`: Algorithms 18 to 20, each as the sequence of its stages with the standard's lines
+beside every launch. The stages follow the standard's sections: `sycl/wots.hpp`, `sycl/xmss.hpp`,
+`sycl/hypertree.hpp` and `sycl/fors.hpp`, on the hash functions of `sycl/crypto_functions.hpp` and the addresses
+of `sycl/address.hpp`; what waits in device memory, with what each operation uses, is in `sycl/workspace.hpp`.
 
 Applications reach the backend through the GPU API, `openpqc/sycl.h` (library `OpenPQC::sycl`; examples in
 [docs/GPU_ACCELERATION.md §4.2](../../../docs/GPU_ACCELERATION.md#42-api)): a context created for one of the twelve
