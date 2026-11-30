@@ -189,12 +189,7 @@ bool status_aligned(const std::int32_t* status) {
 // memory, memory of another SYCL context) would make the device fault, or, as under DPC++'s Level
 // Zero backend, be read as zeros, and the call would report results computed from them.
 bool usable(const opqc_sycl_mldsa* ctx, const void* p, std::size_t alignment = openpqc::gpu::BUFFER_ALIGN) {
-    if (!p || !openpqc::gpu::aligned(alignment, p)) return false;
-    try {
-        return sycl::get_pointer_type(p, ctx->queue.get_context()) != sycl::usm::alloc::unknown;
-    } catch (...) {
-        return false;
-    }
+    return p && openpqc::gpu::aligned(alignment, p) && openpqc::gpu::is_usm(ctx->queue, p);
 }
 bool usable_status(const opqc_sycl_mldsa* ctx, const std::int32_t* status) {
     return usable(ctx, status, alignof(std::int32_t));

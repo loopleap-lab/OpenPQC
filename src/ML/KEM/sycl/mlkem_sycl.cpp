@@ -254,12 +254,7 @@ LevelSizes sizes_of(int level) {
 // under DPC++'s Level Zero backend, be read as zeros, and the call would report results computed from
 // them.
 bool usable(const opqc_sycl_mlkem* ctx, const void* p, std::size_t alignment) {
-    if (!p || !openpqc::gpu::aligned(alignment, p)) return false;
-    try {
-        return sycl::get_pointer_type(p, ctx->queue.get_context()) != sycl::usm::alloc::unknown;
-    } catch (...) {
-        return false;
-    }
+    return p && openpqc::gpu::aligned(alignment, p) && openpqc::gpu::is_usm(ctx->queue, p);
 }
 bool usable(const opqc_sycl_mlkem* ctx, const void* p) {
     return usable(ctx, p, openpqc::gpu::BUFFER_ALIGN);
@@ -540,29 +535,6 @@ int self_test(opqc_sycl_mlkem* ctx) {
 }
 #endif // OPQC_MLKEM_SYCL_SELF_TEST
 
-// The device of create (openpqc_mlkem_sycl.h): index `device`, or for -1 the index that
-// OPENPQC_SYCL_DEVICE names, or SYCL's default device when it is unset or empty. The variable must
-// be a decimal index, nothing else: atoi would read "gpu" or a typo as 0 and "1abc" as 1, and a
-// service would run on a device nobody chose.
-bool resolve_device(int device, sycl::device& out) {
-    if (device < -1) return false;
-    if (device == -1) {
-        const char* env = std::getenv("OPENPQC_SYCL_DEVICE");
-        if (!env || *env == '\0') {
-            out = sycl::device(sycl::default_selector_v);
-            return true;
-        }
-        long long index = 0;
-        for (const char* c = env; *c != '\0'; c++) {
-            if (*c < '0' || *c > '9') return false;
-            index = index * 10 + (*c - '0');
-            if (index > INT_MAX) return false;
-        }
-        device = static_cast<int>(index);
-    }
-    return openpqc::gpu::select_device(device, out);
-}
-
 // create, on the device with index `device` (opqc_sycl_mlkem_create) or on the device `given`, in the SYCL
 // context `app` if it is not nullptr (the GPU API, Core/sycl/opqc_sycl_backends.hpp), with the self-test in a
 // build with it (CREATE_SELF_TEST)
@@ -591,7 +563,7 @@ int create_context(opqc_sycl_mlkem** out, int level, std::size_t max_batch, int 
     return guarded([&] {
         sycl::device dev;
         if (given) dev = *given;
-        else if (!resolve_device(device, dev)) return -1;
+        else if (!openpqc::gpu::select_device(device, dev)) return -1;
         // destroyed on every way out but the last (an exception included: no leak of device memory)
         std::unique_ptr<opqc_sycl_mlkem, void (*)(opqc_sycl_mlkem*)> ctx(
                 new opqc_sycl_mlkem(dev, level, max_batch, app), [](opqc_sycl_mlkem* c) { openpqc::gpu::destroy(c); });

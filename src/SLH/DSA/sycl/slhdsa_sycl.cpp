@@ -198,24 +198,14 @@ bool aligned(const T*... p) {
     return openpqc::gpu::aligned(openpqc::gpu::BUFFER_ALIGN, p...);
 }
 
-// Whether the device can use p, a buffer of a call: USM memory of the context's SYCL context (device, host or
-// shared memory: sycl::get_pointer_type). Anything else -- pageable host memory, memory of another SYCL context --
-// would make the device fault, or, as on an Intel GPU under DPC++'s Level Zero backend, be read as zeros, and the
-// call would report results computed from them. The runtime's answer is all there is to go on, and some pointers
-// pass that should not: AdaptiveCpp's OpenMP host device takes every pointer for memory of its own, another GPU's
-// device memory included (a kernel, or verify_any's fill of status after a failure, then ended the process with
-// SIGSEGV); DPC++'s Level Zero backend and the OpenMP host device still report freed memory as the context's
-// (AdaptiveCpp's Level Zero backend refused freed buffers); and DPC++ reports device memory that the other
-// platform of the same Intel GPU allocated (Level Zero for an OpenCL context, OpenCL for a Level Zero one) as
-// device memory of this context's device (sycl::get_pointer_device says so too), and AdaptiveCpp did the same
-// with OpenCL memory and a Level Zero context, although the kernels cannot use it.
+// Whether the device can use p, a buffer of a call: USM memory of the context's SYCL context (Core's is_usm,
+// which says what the runtimes answer). Some pointers pass that should not: where AdaptiveCpp's OpenMP host device
+// took another GPU's device memory for its own, a kernel, or verify_any's fill of status after a failure, ended
+// the process with SIGSEGV; AdaptiveCpp's Level Zero backend refused freed buffers, DPC++'s did not; and both
+// compilers reported memory of the other platform of an Intel GPU (Level Zero for an OpenCL context, OpenCL for a
+// Level Zero one; sycl::get_pointer_device says so too) as this context's, although the kernels cannot use it.
 bool usm(const opqc_sycl_slhdsa* ctx, const void* p) noexcept {
-    if (!p) return false;
-    try {
-        return sycl::get_pointer_type(p, ctx->queue.get_context()) != sycl::usm::alloc::unknown;
-    } catch (...) {
-        return false;
-    }
+    return openpqc::gpu::is_usm(ctx->queue, p);
 }
 
 // The last of a call's argument checks, made with the lock held once NULL pointers and alignment have been

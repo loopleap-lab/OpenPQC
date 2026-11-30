@@ -43,6 +43,24 @@ bool aligned(std::size_t alignment, const T*... p) {
     return ((reinterpret_cast<std::uintptr_t>(p) % alignment == 0) && ...);
 }
 
+// Whether the device of the queue q can use p, a buffer of a call: USM memory of the queue's SYCL context (device,
+// host or shared memory: sycl::get_pointer_type). Anything else -- pageable host memory, memory of another SYCL
+// context -- would make the device fault, or, as on an Intel GPU under DPC++'s Level Zero backend, be read as
+// zeros, and the call would report results computed from them. False for NULL, and where the runtime throws. The
+// runtime's answer is all there is to go on, and some pointers pass that should not: AdaptiveCpp's OpenMP host
+// device takes every pointer for memory of its own, another GPU's device memory included; DPC++'s Level Zero
+// backend and the OpenMP host device still report freed memory as the context's; and DPC++ reports device memory
+// that the other platform of the same Intel GPU allocated as device memory of this context's device.
+template <class Queue>
+bool is_usm(const Queue& q, const void* p) noexcept {
+    if (!p) return false;
+    try {
+        return sycl::get_pointer_type(p, q.get_context()) != sycl::usm::alloc::unknown;
+    } catch (...) {
+        return false;
+    }
+}
+
 // The asynchronous errors (device faults found by a wait, see opqc_sycl_context.hpp) that the
 // async handlers of all OpenPQC contexts of the process have been given so far, failed allocations
 // aside (they report themselves), and the handlers' way of adding to that count. AdaptiveCpp keeps a
