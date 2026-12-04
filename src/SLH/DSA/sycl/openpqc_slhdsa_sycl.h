@@ -154,9 +154,6 @@
  * way out. A device that computes a wrong result, or skips part of the test, gets no
  * context and OPENPQC_ERR_SELF_TEST (-7); a device error, -2. It costs one KeyGen, one
  * signature and two verifications at create (measured: docs/GPU_ACCELERATION.md, Section 4.2).
- * In a build with Verify's variants (Experiments, below) the two verifications run on the
- * library's launches and once more on the variants', with verdicts of their own, so that the
- * test has launched every kernel that a call of the context can, on whatever variant.
  */
 
 /*
@@ -205,7 +202,8 @@ typedef struct opqc_sycl_slhdsa opqc_sycl_slhdsa;
  * environment variable OPENPQC_SYCL_DEVICE=<index> can set; a malformed value or an
  * index out of range returns -1, openpqc_sycl.h). Device memory for
  * `max_batch` operations per launch is allocated; larger calls are split into
- * launches of max_batch operations. Per operation (opqc_sycl_slhdsa_workspace_bytes):
+ * launches of max_batch operations (verification: of as many as the workspace has room
+ * for in Verify's own sections, opqc_sycl_slhdsa_verify_batch). Per operation (opqc_sycl_slhdsa_workspace_bytes):
  * 1.97 MiB (128s), 104 KiB (128f), 6.46 MiB (192s), 222 KiB (192f), 11.07 MiB
  * (256s) and 587 KiB (256f), the same for SHA2 and SHAKE within 96 bytes; mostly
  * the FORS leaves and the WOTS+ chain ends of a signature (in FIPS 140-3 mode |SIG| + 8
@@ -324,31 +322,19 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_memcpy(opqc_sycl_slhdsa *ctx, v
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_memcpy_async(opqc_sycl_slhdsa *ctx, void *dst, const void *src,
                                                               size_t bytes);
 
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-/* Experiments (a build with OPENPQC_PERF_EXPERIMENTS): how the context's later verification calls run, the sum
- * of 1 (a launch holds as many signatures as the workspace has room for in Verify's own sections, not
- * max_batch) and 2 (every signature gets a team of work-items, which share out the WOTS+ chains of a layer and
- * each walk theirs in one loop); 0: the library's launches, with which a context starts. KeyGen's pair-wise
- * consistency test keeps the library's launches. Every variant gives the same verdicts, and its kernels have
- * passed create's self-test where a build has it (Self-test). Returns 0, or -1 for NULL or another variant. */
-OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_set_experiment(opqc_sycl_slhdsa *ctx, unsigned variant);
-/* Testing interfaces of the experiments. set_initial_experiment: the variant (0 to 3) that the contexts which
- * the process creates from now on start with, in place of 0, so that a test program runs all its contexts on
- * a variant. The contexts that exist keep theirs. Returns 0, or -1 for another value. set_verify_team, for the context's later calls on 2: verify_team, the work-items per
- * signature (1 to 128; at most a chain each), or 0, with which a context starts, for a size chosen from the
- * launch's; verify_group, the largest work-group to use, at most what the device allows and 256, or 0, with
- * which a context starts, for that limit: a smaller one is for the tests, which a device with a low limit
- * would otherwise be the first to try. Returns 0, or -1 for NULL or values out of range. */
-OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_testing_set_initial_experiment(unsigned variant);
+/* How verification runs: the signatures that one launch of a verification call holds, as many as the workspace
+ * has room for in Verify's own sections (at least max_batch); and the work-items that each signature of a launch
+ * of `count` signatures gets, who share out the WOTS+ chains of a layer (chosen from the launch's size). 0 for
+ * NULL. */
+OPENPQC_API size_t opqc_sycl_slhdsa_verify_batch(opqc_sycl_slhdsa *ctx);
+OPENPQC_API unsigned opqc_sycl_slhdsa_verify_team(opqc_sycl_slhdsa *ctx, size_t count);
+/* Testing interface, for the context's later verification calls: verify_team, the work-items per signature (1 to
+ * 128; at most a chain each), or 0, with which a context starts, for a size chosen from the launch's; verify_group,
+ * the largest work-group to use, at most what the device allows and 256, or 0, with which a context starts, for
+ * that limit: a smaller one is for the tests, which a device with a low limit would otherwise be the first to try.
+ * Returns 0, or -1 for NULL or values out of range. */
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_slhdsa_testing_set_verify_team(opqc_sycl_slhdsa *ctx, unsigned verify_team,
                                                                          unsigned verify_group);
-/* The signatures that one launch of a verification call holds on the context's variant (max_batch without 1);
- * 0 for NULL */
-OPENPQC_API size_t opqc_sycl_slhdsa_verify_batch(opqc_sycl_slhdsa *ctx);
-/* The work-items that each signature of a launch of `count` signatures gets on the context's variant; 0 for
- * the library's one work-item per signature, and for NULL */
-OPENPQC_API unsigned opqc_sycl_slhdsa_verify_team(opqc_sycl_slhdsa *ctx, size_t count);
-#endif
 
 #ifdef __cplusplus
 }

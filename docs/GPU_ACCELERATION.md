@@ -511,21 +511,26 @@ are the CPU library's (`OPQC_SYCL_MLKEM_INVALID_PK` -4, `_INVALID_SK` -5).
 | Stage | FIPS 203 step | Work-items |
 |---|---|---|
 | `keygen_seed` | (ρ, σ) = G(d ‖ k) | one per operation |
-| `sample_matrix<P, T>` | Â or Âᵀ: SampleNTT(ρ ‖ j ‖ i), Alg. 7 | one per matrix entry |
-| `prf<P, η>` | PRF_η(σ or r, N): 64η bytes per polynomial | one per polynomial |
+| `sample_matrix_work<P, T>` | Â or Âᵀ: SampleNTT(ρ ‖ j ‖ i), Alg. 7 | one per matrix entry |
+| `prf_work<P>` | PRF_η(σ or r, N) of every polynomial of an operation: 64η bytes each | one per polynomial |
 | `keygen_arith<P>` | CBD, NTT(s, e), t̂ = Â∘ŝ + ê, ByteEncode₁₂, key layout (Alg. 13, 16) | a team of 32 per operation |
-| `hash_ek<P>` | H(ek), into dk (KeyGen) or the workspace (Encaps) | one per operation |
-| `encaps_seed` | (K, r) = G(m ‖ H(ek)) | one per operation |
+| `hash_ek<P>` | H(ek), into dk (KeyGen) | one per operation |
+| `encaps_seed_work<P>` | H(ek), then (K, r) = G(m ‖ H(ek)) | one per operation |
 | `encrypt<P, false>` | K-PKE.Encrypt with the FIPS 203 §7.2 check (Alg. 14, 17) | a team of 32 per operation |
-| `decrypt<P>` | K-PKE.Decrypt (Alg. 15) | a team of 32 per operation |
-| `decaps_hash<P>` | FIPS 203 §7.3 check, (K′, r′) = G(m′ ‖ h), K̄ = J(z ‖ c) | one per operation |
+| `decrypt_work<P>` | K-PKE.Decrypt (Alg. 15) | a team of 32 per operation |
+| `decaps_check_work<P>`, `decaps_reject_work<P>` | FIPS 203 §7.3 check; K̄ = J(z ‖ c) | one per operation |
+| `decaps_seed<P>` | (K′, r′) = G(m′ ‖ h) | one per operation |
 | `encrypt<P, true>` | re-encryption, constant-time compare and select (Alg. 18) | a team of 32 per operation |
 
-| Operation | Kernels, in order on one queue |
+| Operation | Launches, in order on one queue (+: in one launch, each kind of work in work-groups of its own) |
 |---|---|
-| KeyGen | G → SampleNTT(Â) → PRF(s, e) → arithmetic and encoding → H(ek) into dk → clear the workspace |
-| Encaps | H(ek) → G → SampleNTT(Âᵀ) → PRF η₁ (y) → PRF η₂ (e₁, e₂) → encrypt → clear |
-| Decaps | decrypt → hashes (check, G, J) → SampleNTT(Âᵀ) → PRF η₁ → PRF η₂ → re-encrypt and select → clear |
+| KeyGen | G → SampleNTT(Â) + PRF(s, e) → arithmetic and encoding → H(ek) into dk → clear the workspace |
+| Encaps | H(ek) and G + SampleNTT(Âᵀ) → PRF (y, e₁, e₂) → encrypt → clear |
+| Decaps | decrypt + check + J + SampleNTT(Âᵀ) → G → PRF (y, e₁, e₂) → re-encrypt and select → clear |
+
+Until December 2026 every stage had a launch of its own (KeyGen 5, Encaps 6 and Decaps 6 launches, PRF η₁ and η₂
+apart); the shared launches were variants of experiment builds first (`src/ML/KEM/README.md`, GPU backend). The
+measurements of §6 and later sections were made with launches of their own unless they say otherwise.
 
 **Hashing stages** run one work-item per independent sponge across the batch, in work-groups of 128. Every work-item
 hashes; with a fused one-operation-per-group design only k² or 1 of them would.
@@ -592,7 +597,7 @@ backend's at large batches (§6.2).
   exactly the integers for which ByteEncode₁₂(ByteDecode₁₂(ek)) ≠ ek, the test as FIPS 203 §7.2 states it;
   `test_mlkem_math` checks the equivalence for all 4,096 values at each of the eight positions of a chunk. The CPU
   library re-encodes literally. On the GPU the literal form doubled the registers of the kernel (§4.10).
-- **Decaps** checks dk as FIPS 203 §7.3 states it, recomputing H(ek) in `decaps_hash`.
+- **Decaps** checks dk as FIPS 203 §7.3 states it, recomputing H(ek) in `decaps_check_work`.
 
 Both checks act on public data. Their results go to the status array, and an operation whose key fails its check
 gets zeros in place of its ciphertext (Encaps) and shared secret, never values computed from that key.
@@ -1320,12 +1325,13 @@ workspace section a call used is zeroized after it, and the tree kernels clear t
   What a script checks: `scripts/check_kernel_branches.py` reads the PTX that DPC++ and AdaptiveCpp generate for
   NVIDIA GPUs and finds, in every kernel, the branches whose condition comes from device memory, the loads and
   stores whose address does, and the divisions with such an operand. It cannot tell a secret from public data, so it
-  does not judge the library's kernels. It holds every kernel of a launch variant (`OPENPQC_PERF_EXPERIMENTS`) to
-  the library's kernels with the same work: no such branch, address or division that they lack, and none at all
-  where the work is new and secret (`scripts/kernel_branches.policy` has a line for every kernel, and a kernel
-  without one fails; test `gpu_kernel_branches`). What it does not reach: the machine code that `ptxas` makes of
-  the PTX, where the select above became `SEL` and `LDG`; SPIR-V and the code of CPU devices; and a leak in a
-  library kernel, which is the reference.
+  does not judge every kernel. It holds the kernels of stages that share a launch, and others that handle secrets,
+  to the kernels with the same work or to the findings that their line names: no such branch, address or division
+  that those lack, and none at all where the work is secret alone (`scripts/kernel_branches.policy` has a line for
+  every kernel, and a kernel without one fails; test `gpu_kernel_branches`). These were the launch variants of
+  experiment builds, held to the library's kernels, until the library took them (December 2026). What it does not
+  reach: the machine code that `ptxas` makes of the PTX, where the select above became `SEL` and `LDG`; SPIR-V and
+  the code of CPU devices; and a leak in a kernel that is a reference.
 
   Candidates for checking more are Owl [P42], a differential tracer for CUDA, comparing address and branch traces
   for two different secrets, and reading the generated SASS or SPIR-V for branches on secret registers. Until device
@@ -1515,9 +1521,10 @@ states the contract):
   `opqc_sycl_mldsa_free` does not wipe.
 - The throughput figures of the README, and those of the Summary, were measured before these changes and not again;
   the costs of the zeroizations and of `sync`'s command are given above.
-- Experiment builds (`OPENPQC_PERF_EXPERIMENTS`) hold two variants of the backend, measured on one other machine:
-  launches shared by stages that need nothing of each other, and the hints and the challenge in the same passes
-  for every input (`src/ML/DSA/README.md`, Experiments).
+- The backend shares launches between stages that need nothing of each other in small calls of KeyGen and
+  Verify, and takes Verify's hints and challenge in the same passes for every input from a launch size on: two
+  variants of experiment builds until December 2026, measured on an RTX 2080 SUPER and an H100
+  (`src/ML/DSA/README.md`, Experiments).
 
 ### 10.4 FN-DSA
 
@@ -1541,8 +1548,8 @@ states the contract):
 ### 10.6 SLH-DSA
 
 The baseline (§12) is built so that each of the planned experiments is a compile-time variant of one stage or of the
-sequence of stages. None has been run, except a first form of E5 in experiment builds (`OPENPQC_PERF_EXPERIMENTS`;
-`src/SLH/DSA/README.md`, Experiments). In the order the baseline's measurements recommend, with the gains **estimated**
+sequence of stages. None has been run except E5, whose Verify with a team of work-items per signature, in launches of
+its own size, the library has taken (`src/SLH/DSA/README.md`, Experiments). In the order the baseline's measurements recommend, with the gains **estimated**
 from its stage profile (DPC++ RTX, Sign at f batch 512 / s batch 64), the hash-call counts and estimates from the
 literature, not measured:
 

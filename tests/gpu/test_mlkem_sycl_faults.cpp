@@ -79,13 +79,11 @@
 //   FIPS mode  (FIPS 140-3 mode only) test_mlkem_sycl_faults compiles the backend with OPENPQC_FIPS140_3 alone,
 //              with which it must have KeyGen's pair-wise consistency test and the self-test of create, so that
 //              the cases above run on it
-//   variants   (a build with OPENPQC_PERF_EXPERIMENTS, which compiles the backend with its launch variants) every
-//              case above but create runs on each of the four: the library's launches and the three variants
-//              (on_variant), with the launches per chunk of each. The launches that the variants' stages shape
-//              themselves go through Core's launch_kernel and launch_command_group, renamed and counted as the
-//              others. success checks that the three calls make the launches that the cases count on
-//   kernels    (with the self-test of create) the kernels that keypair_derand, enc_derand and dec launch on every
-//              variant are all among those that create's self-test launched (a kernel: the type of its function)
+//   launches   the launches that a stage shapes itself (several stages' work in one: together) go through Core's
+//              launch_kernel and launch_command_group, renamed and counted as the others; success checks that
+//              the three calls make the launches that the cases count on
+//   kernels    (with the self-test of create) the kernels that keypair_derand, enc_derand and dec launch are all
+//              among those that create's self-test launched (a kernel: the type of its function)
 //
 // The two builds: test_mlkem_sycl_faults_pct compiles the backend with OPENPQC_MLKEM_KEYGEN_PCT and the developer
 // definition OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST, as FIPS 140-3 mode builds the library; test_mlkem_sycl_faults
@@ -178,7 +176,7 @@ void counted_for_each_team(sycl::queue& q, std::size_t n, std::size_t local_word
     if (Launches::admit(n)) for_each_team<Word, TeamSize, TeamsPerGroup>(q, n, local_words, f);
 }
 
-// The launches that the variants' stages shape themselves (several kinds of work in one): counted, left out and
+// The launches that a stage shapes itself (several stages' work in one: together): counted, left out and
 // thrown as the others; there is no one operation to run them without (shrink_at)
 template <class Kernel>
 void counted_launch_kernel(sycl::queue& q, std::size_t work_items, std::size_t group, Kernel kernel) {
@@ -348,18 +346,13 @@ int failures = 0;
 
 constexpr std::size_t N = 257, BATCH = 100;
 constexpr std::size_t PK = OPENPQC_MLKEM768_PUBLICKEYBYTES, SK = OPENPQC_MLKEM768_SECRETKEYBYTES, CT = OPENPQC_MLKEM768_CIPHERTEXTBYTES;
-// The kernel launches per chunk of the variant that the cases run on (on_variant sets them): the library's, here,
-// or those of a launch variant of the backend (ML/KEM/sycl/experiments.hpp; a build with OPENPQC_PERF_EXPERIMENTS).
-// With the PRF outputs of Encaps and Decaps in one launch, those two have one fewer; side by side, KeyGen has
-// sample_matrix with prf, Encaps hash_ek and encaps_seed with sample_matrix, and Decaps decrypt with the check, J
-// and sample_matrix, then (K', r'). hash_ek is KeyGen's last launch and keygen_arith the one before it, and
-// encrypt the last of Encaps and of Decaps, on every variant.
-long KEYGEN_LAUNCHES = 5;   // keygen_seed, sample_matrix, prf, keygen_arith, hash_ek
-long ENCAPS_LAUNCHES = 6;   // hash_ek, encaps_seed, sample_matrix, prf (y), prf (e1, e2), encrypt
-long DECAPS_LAUNCHES = 6;   // decrypt, decaps_hash, sample_matrix, prf (y), prf (e1, e2), encrypt
+// The kernel launches per chunk (mlkem_internal.hpp). hash_ek is KeyGen's last launch and keygen_arith the one
+// before it, and encrypt the last of Encaps and of Decaps.
+constexpr long KEYGEN_LAUNCHES = 4;   // keygen_seed, sample_matrix with prf, keygen_arith, hash_ek
+constexpr long ENCAPS_LAUNCHES = 3;   // encaps_seed (H(ek) and G) with sample_matrix, prf, encrypt
+constexpr long DECAPS_LAUNCHES = 4;   // decrypt with the check, J and sample_matrix; decaps_seed; prf; encrypt
 // KeyGen's pair-wise consistency test, per chunk: Encaps, Decaps and the verdict, the last
-long PCT_LAUNCHES = ENCAPS_LAUNCHES + DECAPS_LAUNCHES + 1;
-unsigned VARIANT = 0;       // the variant that Fixture gives its context (0: the library's launches)
+constexpr long PCT_LAUNCHES = ENCAPS_LAUNCHES + DECAPS_LAUNCHES + 1;
 constexpr std::int32_t FAILED = OPQC_SYCL_MLKEM_FAILED;
 
 bool all(const std::uint8_t* p, std::size_t n, std::uint8_t v) {
@@ -389,9 +382,6 @@ struct Fixture {
     explicit Fixture(int device) {
         CHECK(opqc_sycl_mlkem_create(&ctx, 768, BATCH, device) == 0);
         if (!ctx) return;
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-        CHECK(opqc_sycl_mlkem_set_experiment(ctx, VARIANT) == 0);
-#endif
         const auto dev = [&](std::size_t bytes) { return static_cast<std::uint8_t*>(opqc_sycl_mlkem_malloc(ctx, bytes)); };
         const auto host = [&](std::size_t bytes) {
             return static_cast<std::uint8_t*>(opqc_sycl_mlkem_malloc_host(ctx, bytes));
@@ -496,7 +486,7 @@ void success(int device, const Oracle& o) {
     CHECK(bad_random == 0 && f.count_status(0, N, 0) == N);
     const std::size_t after_random = f.secret_nonzero();
     CHECK(after_keygen == 0 && after_encaps == 0 && after_decaps == 0 && after_random == 0);
-    // the launches of the three calls (three chunks each) are those that the cases below count on for this variant
+    // the launches of the three calls (three chunks each) are those that the cases below count on
     const long pct_launches = openpqc::mlkem::gpu::KEYGEN_PCT ? PCT_LAUNCHES : 0;
     CHECK(keygen_launches == 3 * (KEYGEN_LAUNCHES + pct_launches) && encaps_launches == 3 * ENCAPS_LAUNCHES &&
           decaps_launches == 3 * DECAPS_LAUNCHES);
@@ -830,67 +820,12 @@ void failed_create(int device) {
                 again ? ", the lesser of two passes" : "", would_leak, on_gpu ? "" : "; a CPU device: not checked");
 }
 
-// The cases run on one variant of the backend's launches at a time: 0, the library's, and in a build with
-// OPENPQC_PERF_EXPERIMENTS also 1 to 3 (ML/KEM/sycl/experiments.hpp). on_variant makes `variant` the one that
-// every Fixture gives its context, and sets the launches per chunk to those of the variant as a context of the
-// device takes it (a device that is no GPU keeps the library's launches where stages would share one). Returns
-// the variant that such a context runs, or -1 if none could be made.
-int on_variant([[maybe_unused]] int device, unsigned variant) {
-    VARIANT = variant;
-    unsigned taken = 0;
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-    opqc_sycl_mlkem* ctx = nullptr;
-    if (opqc_sycl_mlkem_create(&ctx, 768, 1, device) != 0 || !ctx) return -1;
-    CHECK(opqc_sycl_mlkem_set_experiment(ctx, variant) == 0);
-    taken = ctx->experiment;
-    opqc_sycl_mlkem_destroy(ctx);
-#endif
-    const long once = (taken & 1) != 0 ? 1 : 0, side = (taken & 2) != 0 ? 1 : 0;   // PRF_ONCE, SIDE_BY_SIDE
-    KEYGEN_LAUNCHES = 5 - side;
-    ENCAPS_LAUNCHES = 6 - once - 2 * side;
-    DECAPS_LAUNCHES = 6 - once - side;
-    PCT_LAUNCHES = ENCAPS_LAUNCHES + DECAPS_LAUNCHES + 1;
-    return static_cast<int>(taken);
-}
-
-// A context takes both variants on a GPU, whatever its vendor, and PRF_ONCE alone on any other device
-// (openpqc::mlkem::gpu::experiment::taken_on): what set_experiment leaves of each variant on this device, and that the testing
-// interface for measuring and testing them elsewhere (opqc_sycl_mlkem_testing_set_any_device) makes a new context
-// take them all.
-void device_rule([[maybe_unused]] int device) {
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-    namespace ex = openpqc::mlkem::gpu::experiment;
-    constexpr unsigned ALL = ex::PRF_ONCE | ex::SIDE_BY_SIDE;
-    static_assert(ex::taken_on(true) == ALL, "a GPU takes every variant: nothing here asks which GPU it is");
-    sycl::device dev;
-    CHECK(openpqc::gpu::select_device(device, dev));
-    const unsigned takes = ex::taken_on(dev.is_gpu());
-    opqc_sycl_mlkem* ctx = nullptr;
-    CHECK(opqc_sycl_mlkem_create(&ctx, 768, 1, device) == 0 && ctx);
-    if (ctx) {
-        CHECK(ctx->takes == takes);
-        for (unsigned v = 0; v <= ALL; v++)
-            CHECK(opqc_sycl_mlkem_set_experiment(ctx, v) == 0 && ctx->experiment == (v & takes));
-        opqc_sycl_mlkem_destroy(ctx);
-    }
-    opqc_sycl_mlkem_testing_set_any_device(1);
-    ctx = nullptr;
-    CHECK(opqc_sycl_mlkem_create(&ctx, 768, 1, device) == 0 && ctx);
-    if (ctx) {
-        CHECK(ctx->takes == ALL && opqc_sycl_mlkem_set_experiment(ctx, ALL) == 0 && ctx->experiment == ALL);
-        opqc_sycl_mlkem_destroy(ctx);
-    }
-    opqc_sycl_mlkem_testing_set_any_device(0);
-    std::printf("  device rule: a context of this device takes variant %u of %u\n", takes, ALL);
-#endif
-}
-
 // The self-test of create runs every kernel that a call of the context can launch: the kernels of
-// keypair_derand, enc_derand and dec of N operations on each of `variants` variants must all be among those that
-// create launched. A kernel is known by the type of its function, as the counted launches see it. The verdict of
-// KeyGen's pair-wise consistency test is that test's own kernel, not one of an operation (its Encaps and Decaps
-// are the operations' kernels): create's self-test makes its key pair without the test.
-void self_test_kernels(int device, const Oracle& o, unsigned variants) {
+// keypair_derand, enc_derand and dec of N operations must all be among those that create launched. A kernel is
+// known by the type of its function, as the counted launches see it. The verdict of KeyGen's pair-wise
+// consistency test is that test's own kernel, not one of an operation (its Encaps and Decaps are the operations'
+// kernels): create's self-test makes its key pair without the test.
+void self_test_kernels(int device, const Oracle& o) {
     if (!openpqc::mlkem::gpu::CREATE_SELF_TEST) {
         std::printf("  kernels: " TEST_NO_SELF_TEST "\n");
         return;
@@ -902,10 +837,9 @@ void self_test_kernels(int device, const Oracle& o, unsigned variants) {
     const std::set<std::string> tested = Launches::kernels;
     std::set<std::string> launched;
     std::size_t untested = 0, of_the_pct = 0;
-    for (unsigned v = 0; v < variants; v++) {
-        VARIANT = v;
+    {
         Fixture f(device);
-        if (!f.ok()) continue;
+        if (!f.ok()) return;
         f.put(f.coins, o.coins);
         f.put(f.m, o.m);
         Launches::kernels.clear();
@@ -920,15 +854,14 @@ void self_test_kernels(int device, const Oracle& o, unsigned variants) {
             }
             const bool first = launched.insert(k).second;
             if (first && tested.count(k) == 0 && untested++ < 8)
-                std::fprintf(stderr, "variant %u: a kernel that create's self-test did not launch: %s\n", v, k.c_str());
+                std::fprintf(stderr, "a kernel that create's self-test did not launch: %s\n", k.c_str());
         }
     }
-    VARIANT = 0;
     Launches::kernels.clear();
     CHECK(!tested.empty() && !launched.empty() && untested == 0);
-    std::printf("  kernels: create's self-test launched %zu kernels; KeyGen, Encaps and Decaps on %u variant(s) "
-                "launched %zu, of which the self-test had not run %zu%s\n",
-                tested.size(), variants, launched.size(), untested,
+    std::printf("  kernels: create's self-test launched %zu kernels; KeyGen, Encaps and Decaps launched %zu, of "
+                "which the self-test had not run %zu%s\n",
+                tested.size(), launched.size(), untested,
                 of_the_pct ? " (the verdict of KeyGen's pair-wise consistency test apart)" : "");
 }
 
@@ -950,8 +883,8 @@ void pct(int device, const Oracle& o) {
     const std::size_t left_ok = f.secret_nonzero();
     CHECK(rc_ok == 0 && keys && draws == 3 && left_ok == 0);
     // 201 pairs (chunks of 100, 100 and 1), ek and dk holding `pattern` bytes before, KeyGen or the test broken by
-    // launches left out. KeyGen's pass over all chunks (KEYGEN_LAUNCHES each: 15 launches on the library's) comes
-    // before the test's (PCT_LAUNCHES per chunk: 13).
+    // launches left out. KeyGen's pass over all chunks (KEYGEN_LAUNCHES each: 12 launches) comes
+    // before the test's (PCT_LAUNCHES per chunk: 8).
     // The last pair (chunk 3, a pair of its own): (a) its H(ek) is never written into dk (hash_ek left out), so that
     // Decaps' check of Section 7.3 fails and K' differs; (b) its t^, rho, s^ and z are never written (keygen_arith
     // left out): with the 0xA5 pattern ek passes the modulus check (0xA5A and 0x5A5 are below q) and dk the hash
@@ -1151,25 +1084,10 @@ int main(int argc, char** argv) {
         if (held != 0) std::printf("  %s: %ld USM allocations of Core's helpers still held\n", name, held);
         CHECK(held == 0);
     };
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-    constexpr unsigned VARIANTS = 4;   // the library's launches and the backend's three launch variants
-#else
-    constexpr unsigned VARIANTS = 1;
-#endif
     for (int d = first; d <= last; d++) {
         std::printf("device %d: %s (%s)\n", d, opqc_sycl_device_name(d), opqc_sycl_device_platform(d));
         std::fflush(stdout);
-        for (unsigned v = 0; v < VARIANTS; v++) {
-            const int taken = on_variant(d, v);
-            CHECK(taken >= 0);
-            if (taken < 0) continue;
-            if (VARIANTS > 1) {
-                if (static_cast<unsigned>(taken) != v) {   // the cases of that variant ran above
-                    std::printf(" variant %u: a context of this device runs variant %d instead\n", v, taken);
-                    continue;
-                }
-                std::printf(" variant %u (0: the library's launches)\n", v);
-            }
+        {
             success(d, o);
             none_held("success");
             never_run(d, o);
@@ -1190,13 +1108,10 @@ int main(int argc, char** argv) {
             }
             std::fflush(stdout);
         }
-        CHECK(on_variant(d, 0) == 0);
         failed_create(d);
         none_held("create");
-        self_test_kernels(d, o, VARIANTS);
+        self_test_kernels(d, o);
         none_held("kernels");
-        device_rule(d);
-        none_held("device rule");
         std::fflush(stdout);
     }
     if (failures) {

@@ -1,7 +1,7 @@
 // Copyright (c) The OpenPQC project authors
 // SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
 //
-// test_mldsa_sycl_in_step.cpp  --  the two functions of the ML-DSA backend's experiment IN_STEP
+// test_mldsa_sycl_in_step.cpp  --  the two functions that the ML-DSA backend's Verify takes in step
 // (src/ML/DSA/sycl/in_step.hpp) against the scheme's functions, on the host (no device)
 //
 // usage: test_mldsa_sycl_in_step [cases per parameter set and function = 2000000]

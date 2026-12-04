@@ -91,9 +91,6 @@
 #include "openpqc/testing.h"
 #include "SLH/DSA/scheme/parameter_sets.hpp"
 #include "SLH/DSA/sycl/openpqc_slhdsa_sycl.h"
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-#include "test_experiment.hpp"
-#endif
 
 namespace {
 
@@ -1166,11 +1163,6 @@ int usage(const char* why) {
 } // namespace
 
 int main(int argc, char** argv) {
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)   // the tests slhdsa_sycl_variant<N>: every context on that variant
-    if (!openpqc_test::start_on_experiment("OPENPQC_SLHDSA_SYCL_EXPERIMENT", "openpqc_slhdsa_sycl",
-                                           opqc_sycl_slhdsa_testing_set_initial_experiment))
-        return 1;
-#endif
     const int count = opqc_sycl_device_count();
     if (argc > 1 && std::strcmp(argv[1], "--list-devices") == 0) {
         for (int d = 0; d < count; d++)

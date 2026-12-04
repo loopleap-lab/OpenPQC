@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
 //
 // in_step.hpp  --  ML-DSA on SYCL devices: SampleInBall and HintBitUnpack in the same number of passes for every input, for
-// the kernels of the experiment IN_STEP (sampling.hpp and verify.hpp, in a build with OPENPQC_PERF_EXPERIMENTS)
+// Verify's launches from a size on (verify_prepare_work in verify.hpp; steps in mldsa_internal.hpp)
 //
 // A warp runs a loop at full speed only while all its work-items are in it. The scheme's functions
 // (mldsa_sample_in_ball, mldsa_hint_bit_unpack) have loops whose lengths depend on the data: the work-items of a

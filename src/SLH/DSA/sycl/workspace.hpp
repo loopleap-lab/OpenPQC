@@ -93,7 +93,8 @@ struct Workspace {
     std::uint8_t* seeds;     // 96 B per key: the SHA-256 and SHA-512 states after PK.seed (SHA2)  public
     std::uint8_t* digest;    // the digest (64 B), idx_tree, idx_leaf, the k FORS indices           public
     std::uint8_t* roots;     // (1 + d + k) n B: PK_FORS, the roots of layers 0 .. d - 1, the k FORS roots  public
-    std::uint8_t* digits;    // d len words: the WOTS+ digits of the message of each layer         public
+    std::uint8_t* digits;    // d len words: the WOTS+ digits of the message of each layer (Sign); len
+                             // words and the order of their chains, for one layer at a time (Verify)  public
     std::uint8_t* ends;      // len n B: the chain ends of one WOTS+ key (Verify)                  public
     std::uint8_t* scratch;   // Sign: the FORS leaves, then the WOTS+ chain ends of all layers; KeyGen: those
                              // of the top layer                                                    secret
@@ -122,6 +123,7 @@ struct Space {   // the sections' bytes per operation (or per key: SEEDS), multi
     static constexpr std::size_t digest = round_up(DIGEST_INDICES + 4 * P::k, 64);
     static constexpr std::size_t roots = round_up((1 + P::d + P::k) * n, 64);
     static constexpr std::size_t digits = round_up(4 * P::d * S::len, 64);
+    static constexpr std::size_t verify_digits = round_up(8 * S::len, 64);   // Verify's part of DIGITS (verify_ht)
     static constexpr std::size_t ends = round_up(S::len * n, 64);
     static constexpr std::size_t fors_leaves = P::k * (std::size_t{1} << P::a) * n;
     static constexpr std::size_t chains_layer = leaves * S::len * n;   // the chain ends of one layer's tree
@@ -155,7 +157,7 @@ constexpr std::array<std::size_t, SECTIONS> used_bytes(Kind kind) {
     switch (kind) {
         case Kind::keygen: return {0, Sp::seeds, 0, Sp::roots, 0, 0, Sp::scratch_keygen, Sp::nodes_keygen, 0, 0, 0};
         case Kind::sign: return {0, Sp::seeds, Sp::digest, Sp::roots, Sp::digits, 0, Sp::scratch, Sp::nodes, 0, 0, 0};
-        case Kind::verify: return {0, Sp::seeds, Sp::digest, Sp::roots, Sp::digits, Sp::ends, 0, 0, 0, 0, 0};
+        case Kind::verify: return {0, Sp::seeds, Sp::digest, Sp::roots, Sp::verify_digits, Sp::ends, 0, 0, 0, 0, 0};
         default:
             return {0,         Sp::seeds, Sp::digest, Sp::roots, Sp::digits, Sp::ends, Sp::scratch,
                     Sp::nodes, 0,         section_bytes<P>()[PCT_SIG], section_bytes<P>()[PCT_STATUS]};

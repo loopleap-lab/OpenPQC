@@ -70,9 +70,6 @@
 #include "ML/KEM/sycl/kpke.hpp"
 #include "ML/KEM/sycl/mlkem_internal.hpp"
 #include "ML/KEM/sycl/pct.hpp"
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-#include "ML/KEM/sycl/experiments.hpp"
-#endif
 
 static_assert(OPQC_SYCL_MLKEM_RNG_FAIL == OPENPQC_ERR_RNG &&
               OPQC_SYCL_MLKEM_INVALID_PK == OPENPQC_ERR_INVALID_PUBLIC_KEY &&
@@ -107,10 +104,6 @@ struct opqc_sycl_mlkem : openpqc::gpu::Context<openpqc::mlkem::gpu::SECTIONS> {
     int level;
     Workspace ws{};
     std::unordered_map<void*, Allocation> allocations;   // under the lock
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-    unsigned experiment = 0;   // the launch variant the calls run (set_variant); 0: the library's launches
-    unsigned takes = 0;        // the variants that the context's device takes (experiment::taken_on)
-#endif
 
     opqc_sycl_mlkem(const sycl::device& dev, int lvl, std::size_t batch, const sycl::context* app)
         : openpqc::gpu::Context<openpqc::mlkem::gpu::SECTIONS>(dev, batch, app), level(lvl) {}
@@ -124,63 +117,7 @@ using openpqc::mlkem::gpu::DECAPS_SECRETS;
 using openpqc::mlkem::gpu::ENCAPS_SECRETS;
 using openpqc::mlkem::gpu::KEYGEN_SECRETS;
 
-// The launches of a call: the one place that says which kernels a call of the context launches. The library's
-// (mlkem_internal.hpp, pct.hpp), or, in a build with OPENPQC_PERF_EXPERIMENTS and on a context that has been
-// given one, those of a launch variant (experiments.hpp). The three operations and the pair-wise consistency
-// test go through launch_*; create takes the variants of its device (adopt_variants), and its self-test runs on
-// every set of launches that a call of the context can use (on_each_launch_set).
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-// The launch variant that the context's calls run from now on: what `variant` has of the variants that the
-// context's device takes (experiment::taken_on: SIDE_BY_SIDE on a GPU only)
-void set_variant(opqc_sycl_mlkem* ctx, unsigned variant) { ctx->experiment = variant & ctx->takes; }
-
-template <class P, class... A>
-void launch_keygen(opqc_sycl_mlkem* ctx, A... a) {
-    if (ctx->experiment != 0) gpu::experiment::keygen<P>(ctx->queue, ctx->ws, a..., ctx->experiment);
-    else gpu::keygen<P>(ctx->queue, ctx->ws, a...);
-}
-template <class P, class... A>
-void launch_encaps(opqc_sycl_mlkem* ctx, A... a) {
-    if (ctx->experiment != 0) gpu::experiment::encaps<P>(ctx->queue, ctx->ws, a..., ctx->experiment);
-    else gpu::encaps<P>(ctx->queue, ctx->ws, a...);
-}
-template <class P, class... A>
-void launch_decaps(opqc_sycl_mlkem* ctx, A... a) {
-    if (ctx->experiment != 0) gpu::experiment::decaps<P>(ctx->queue, ctx->ws, a..., ctx->experiment);
-    else gpu::decaps<P>(ctx->queue, ctx->ws, a...);
-}
-template <class P, class... A>
-void launch_keygen_pct(opqc_sycl_mlkem* ctx, A... a) {
-    if (ctx->experiment != 0) gpu::experiment::keygen_pct<P>(ctx->queue, ctx->ws, a..., ctx->experiment);
-    else gpu::keygen_pct<P>(ctx->queue, ctx->ws, a...);
-}
-
-// The variants that the new context's device takes, and the one that its calls start with
-void adopt_variants(opqc_sycl_mlkem* ctx, const sycl::device& dev) {
-    namespace ex = gpu::experiment;
-    ctx->takes = ex::taken_on(dev.is_gpu() || ex::any_device.load());
-    set_variant(ctx, ex::initial_experiment.load());
-}
-
-// f(ctx) on the library's launches, and once more on the sum of the variants that the device takes, whose
-// kernels are those of each variant alone. The context keeps the variant it had. Returns the first result of f
-// that is not 0.
-template <class F>
-int on_each_launch_set(opqc_sycl_mlkem* ctx, F f) {
-    // (given back on every way out: f can throw, as taking the context's lock can)
-    struct Restore {
-        opqc_sycl_mlkem* owner;
-        unsigned variant;
-        ~Restore() { owner->experiment = variant; }
-    } restore{ctx, ctx->experiment};
-    namespace ex = gpu::experiment;
-    set_variant(ctx, 0);
-    int rc = f(ctx);
-    set_variant(ctx, ex::PRF_ONCE | ex::SIDE_BY_SIDE);
-    if (rc == 0 && ctx->experiment != 0) rc = f(ctx);
-    return rc;
-}
-#else
+// The launches of a call (mlkem_internal.hpp, pct.hpp), on the context's queue and workspace
 template <class P, class... A>
 void launch_keygen(opqc_sycl_mlkem* ctx, A... a) {
     gpu::keygen<P>(ctx->queue, ctx->ws, a...);
@@ -197,12 +134,6 @@ template <class P, class... A>
 void launch_keygen_pct(opqc_sycl_mlkem* ctx, A... a) {
     gpu::keygen_pct<P>(ctx->queue, ctx->ws, a...);
 }
-inline void adopt_variants(opqc_sycl_mlkem*, const sycl::device&) {}
-template <class F>
-int on_each_launch_set(opqc_sycl_mlkem* ctx, F f) {
-    return f(ctx);
-}
-#endif
 
 // Zeroizes the given secret workspace sections of the first `ops` operations; the memsets are
 // queued behind the operation that used them.
@@ -526,12 +457,10 @@ int known_answers(opqc_sycl_mlkem* ctx) {
 }
 
 // The self-test of create (CREATE_SELF_TEST; openpqc_mlkem_sycl.h, Self-test): the known-answer test on every
-// kernel that a call of the context can launch. On the library's launches; and, in a build with the launch
-// variants (OPENPQC_PERF_EXPERIMENTS), once more on the sum of the variants that the device takes, whose kernels
-// are those of each variant alone: a variant chosen later (opqc_sycl_mlkem_set_experiment) then launches nothing
-// that has not passed. The context keeps the variant it had. Returns what known_answers does.
+// kernel that a call of the context can launch (every call of an operation launches the same kernels, whatever
+// its size). Returns what known_answers does.
 int self_test(opqc_sycl_mlkem* ctx) {
-    return on_each_launch_set(ctx, known_answers);
+    return known_answers(ctx);
 }
 #endif // OPQC_MLKEM_SYCL_SELF_TEST
 
@@ -578,7 +507,6 @@ int create_context(opqc_sycl_mlkem** out, int level, std::size_t max_batch, int 
                             at(gpu::PRF),
                             at(gpu::MSG),
                             at(gpu::KBAR),
-                            at(gpu::HEK),
                             reinterpret_cast<std::int32_t*>(at(gpu::DK_CHECK)),
                             at(gpu::COINS),
                             at(gpu::PCT_CT),
@@ -586,7 +514,6 @@ int create_context(opqc_sycl_mlkem** out, int level, std::size_t max_batch, int 
                             reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)),
                             reinterpret_cast<std::uint32_t*>(extra),
                             reinterpret_cast<std::uint32_t*>(extra) + 1};
-        adopt_variants(ctx.get(), dev);   // before the self-test
 #if OPQC_MLKEM_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
         if (rc != 0) return rc;
@@ -656,25 +583,6 @@ extern "C" int opqc_sycl_mlkem_dec(opqc_sycl_mlkem* ctx, std::uint8_t* ss, const
     const bool ok = n == 0 || (usable(ctx, ss) && usable(ctx, ct) && usable(ctx, sk));
     return status_call(ctx, status, n, ok, {{ss, 32}}, [&] { return decaps_chunks(ctx, ss, ct, sk, status, n); });
 }
-
-#if defined(OPENPQC_MLKEM_SYCL_EXPERIMENTS)
-// The launch variant of the context's later calls (openpqc_mlkem_sycl.h)
-extern "C" int opqc_sycl_mlkem_set_experiment(opqc_sycl_mlkem* ctx, unsigned variant) {
-    if (!ctx || variant > (gpu::experiment::PRF_ONCE | gpu::experiment::SIDE_BY_SIDE)) return -1;
-    const Lock lock(ctx->mutex);
-    set_variant(ctx, variant);
-    return 0;
-}
-
-// Testing interfaces (openpqc_mlkem_sycl.h): the launch variant that the contexts created from now on start
-// with, and whether they take every variant on any device
-extern "C" int opqc_sycl_mlkem_testing_set_initial_experiment(unsigned variant) {
-    if (variant > (gpu::experiment::PRF_ONCE | gpu::experiment::SIDE_BY_SIDE)) return -1;
-    gpu::experiment::initial_experiment.store(variant);
-    return 0;
-}
-extern "C" void opqc_sycl_mlkem_testing_set_any_device(int any) { gpu::experiment::any_device.store(any != 0); }
-#endif
 
 // Memory (Core/sycl/opqc_sycl_context.hpp). Every buffer handed out is remembered with its size,
 // so that free can overwrite it: a buffer that held dk, K or coins would otherwise come back with

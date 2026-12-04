@@ -219,7 +219,8 @@ projects that use it.
 
 - The API and the ABI may change: OpenPQC is version 0.3.0 and has no releases yet
   ([SECURITY.md](../../SECURITY.md#maturity-and-scope)).
-- SLH-DSA currently uses a baseline GPU pipeline; further optimization experiments are planned. FN-DSA is planned
+- SLH-DSA's GPU pipeline is the baseline with a faster Verify (a team of work-items per signature); further
+  optimization experiments are planned. FN-DSA is planned
   (waiting for FIPS 206) and is not yet implemented.
 - What an integrator must supply or know (an approved random bit generator, the rules for threads and stacks, what
   is not destroyed, the contract of the GPU backends) is in

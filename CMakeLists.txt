@@ -60,9 +60,9 @@ set(OPENPQC_SYCL_FLAGS "" CACHE STRING
     "Extra flags for SYCL code, e.g. -Xsycl-target-backend=nvptx64-nvidia-cuda --offload-arch=sm_86")
 set(OPENPQC_CUPQC_DIR "" CACHE PATH
     "NVIDIA cuPQC SDK directory: builds the cuPQC baseline benchmark (needs CUDA; not part of OpenPQC)")
-# Experiments on the path between the host and the kernels (bench/gpu/exp_*.cpp, bench/cpu/exp_*.cpp, and the
-# launch variants that the SYCL backends compile only with it). OFF: the libraries hold none of that code.
-option(OPENPQC_PERF_EXPERIMENTS "Build the host-path experiments and the backends' launch variants" OFF)
+# Experiments on the path between the host and the kernels (bench/gpu/exp_*.cpp, bench/cpu/exp_*.cpp). The
+# libraries are the same with it and without it.
+option(OPENPQC_PERF_EXPERIMENTS "Build the host-path experiments" OFF)
 
 # Release unless the build type is given: the stack sizes the headers document and the constant-time tests at the
 # build's level are those of optimized code. -DCMAKE_BUILD_TYPE=Debug gives a debug build (-O0).

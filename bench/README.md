@@ -14,9 +14,8 @@ turn their CSV output into tables and figures. They are built with the project (
 | `gpu/profile_stages_sycl.cpp`, `gpu/profile_*_stages_sycl.cpp` | Time per stage of each scheme's GPU pipeline |
 | `gpu/bench_latency_sycl.cpp` | Latency of a small example program, step by step |
 | `gpu/*.cu` | Optional NVIDIA cuPQC baselines (`OPENPQC_CUPQC_DIR`) |
-| `gpu/exp_*_sycl.cpp`, `cpu/exp_drbg_rate.cpp` | Experiments on the path between the host and the kernels (`OPENPQC_PERF_EXPERIMENTS`): overlapped copies, launch variants and sizes, host randomness, ML-DSA's variants, SLH-DSA verification |
+| `gpu/exp_*_sycl.cpp`, `cpu/exp_drbg_rate.cpp` | Experiments on the path between the host and the kernels (`OPENPQC_PERF_EXPERIMENTS`): overlapped copies, launch sizes, host randomness, the team sizes of SLH-DSA's Verify |
 | `compare_gpu.py`, `compare_latency.py` | Tables from the CSV files |
-| `measure_variants.py` | Times the backends' launch variants against the library's kernels on one device, and says whether any is slower ([The launch variants on a device](#the-launch-variants-on-a-device)) |
 | `plot_cpu_vs_gpu.py`, `plot_platforms.py`, `plot_latency.py` | Figures from the CSV files |
 | `bench_common.hpp` | Statistics, timing and GPU monitoring shared by the benchmarks |
 | `CMakeLists.txt` | The benchmark targets, built with `OPENPQC_BUILD_BENCHMARKS` |
@@ -51,23 +50,17 @@ costs when comparing results; batch throughput and single-operation latency meas
 
 ## The launch variants on a device
 
-A build with `OPENPQC_PERF_EXPERIMENTS` holds launch variants of the three SYCL backends
-([ML-KEM](../src/ML/KEM/sycl/openpqc_mlkem_sycl.h), [ML-DSA](../src/ML/DSA/README.md#gpu-backend-sycl),
-[SLH-DSA](../src/SLH/DSA/README.md#experiments)). A context takes them on every GPU, whatever its vendor: nothing
-in the backends asks which GPU it is. The sizes at which the variants change what they launch follow the number
-of compute units that the device reports; the constants in them were fitted on one GPU. On a device that is no GPU
-a context keeps the library's kernels in place of ML-KEM's side-by-side launches and of ML-DSA's variants, which
-were slower on the CPU device measured.
-
-To see what the variants do on a device, build with `OPENPQC_PERF_EXPERIMENTS` and the benchmarks, and run
-
-```sh
-python3 bench/measure_variants.py build --device 0     # the index that the GPU tests print for the device
-```
-
-It runs the three experiment programs, which take every variant on any device
-(`opqc_sycl_<scheme>_testing_set_any_device`), and writes for every size of call the time on each variant as a
-multiple of the time on the library's kernels, and for every variant whether any call was slower (by more than 5 %).
+Until December 2026 a build with `OPENPQC_PERF_EXPERIMENTS` held launch variants of the three SYCL backends, which a
+context ran on request. The library has since taken those that gained: ML-KEM's stages side by side and its PRF
+outputs in one launch ([ML-KEM](../src/ML/KEM/README.md#gpu-backend-sycl)), ML-DSA's shared KeyGen launch and
+Verify's shared and in-step launches ([ML-DSA](../src/ML/DSA/README.md#experiments)), and SLH-DSA's Verify with a
+team of work-items per signature in launches of its own size ([SLH-DSA](../src/SLH/DSA/README.md#experiments)).
+ML-DSA's shared launch and in-step challenge for Sign gained 0 to 4 % and were left out. Every device takes them,
+whatever its vendor; nothing in the backends asks which GPU it is. The sizes at which ML-DSA's launches switch follow
+the number of compute units that the device reports; the constants in them were fitted on one GPU. The programs that
+compared the variants with the earlier kernels (`exp_mlkem_launch_sycl`, `exp_mldsa_launch_sycl` and
+`measure_variants.py`) are in the history before the change (commit dc5f6a6); `exp_slhdsa_verify_sycl` remains, for
+Verify's team sizes.
 
 Measured on 2026-11-29 on one machine, kernels only, medians: every operation of every parameter set (SLH-DSA
 Verify: SHA2-128s with SHA2-128f under DPC++, with SHAKE-256f under AdaptiveCpp) on each variant, in calls of 1 to
@@ -86,11 +79,13 @@ with stages side by side (1.03 under DPC++, 1.10 under AdaptiveCpp), ML-KEM-1024
 (1.05, 1.04), and ML-DSA-65 and -87 KeyGen of 768 with shared launches (1.04 to 1.06). 768 is the largest call
 whose launches are shared on that card (16 operations per compute unit): for the larger parameter sets the size
 at which the variants switch is a little too high, and the sizes are not yet fitted again. On the CPU device
-SLH-DSA's team of work-items per signature, which a context takes there, made the verification of one signature
-6 and 11 % slower and calls of 32 and more several times faster.
+SLH-DSA's team of work-items per signature made the verification of one signature 6 and 11 % slower and calls of
+32 and more several times faster.
 
-The RTX 2080 SUPER is the only GPU measured. Nothing has shown yet that the variants gain on another GPU, of
-NVIDIA or of another vendor: the script above says it for the GPU it runs on.
+On an H100 (the campaign of December 2026, DPC++) no variant was slower than the earlier kernels at any size
+measured: SLH-DSA's Verify 4 to 25 times as fast, ML-KEM's Decaps 1.6 to 2.2 and Encaps 1.3 to 1.7 times and ML-DSA's
+Verify 1.4 to 2.3 times up to 1,024 operations, ML-DSA's KeyGen 5 to 21 % and Sign 0 to 4 %. No GPU of another vendor
+has been measured with them yet.
 
 ## Limits
 

@@ -6,7 +6,8 @@
 // The kernels of K-PKE.KeyGen, Encrypt and Decrypt for every operation of a launch, where the CPU library's
 // scheme/kpke.hpp has their functions: hashing stages (G, SampleNTT, PRF: one work-item per sponge) and
 // arithmetic stages (a team per operation, polynomials.hpp). encrypt also makes the modulus check of
-// Section 7.2 and, for Decaps, the comparison and the selection of Algorithm 18.
+// Section 7.2 and, for Decaps, the comparison and the selection of Algorithm 18. SampleNTT, the PRF and Decrypt
+// hand out their work (<stage>_work), which the operations of mlkem_internal.hpp launch beside other stages.
 //
 // Secrets: sigma, r, the PRF outputs, s, e, y, e1, e2 and m'; rho and the matrix are public.
 // Design:  ../README.md, "GPU backend (`sycl/`)".
@@ -45,10 +46,10 @@ void keygen_seed(sycl::queue& q, const Workspace& ws, const std::uint8_t* coins,
 // 4-8), one work-item per entry. With Transposed, entry (i, j) is A^[j, i], i.e.
 // the matrix A^T of Algorithm 14, line 19.
 template <class P, bool Transposed>
-void sample_matrix(sycl::queue& q, const std::uint8_t* rho_base, std::size_t rho_stride,
-                   std::uint16_t* matrix, std::size_t n) {
+auto sample_matrix_work(const std::uint8_t* rho_base, std::size_t rho_stride, std::uint16_t* matrix,
+                        std::size_t n) {
     constexpr unsigned k = P::k;
-    for_each_item(q, n * k * k, [=](std::size_t t) {
+    return Items{n * k * k, [=](std::size_t t) OPQC_KERNEL_INLINE {
         const std::size_t op = t / (k * k);
         const unsigned e = static_cast<unsigned>(t % (k * k)), i = e / k, j = e % k;
         const std::uint64_t indices = Transposed ? (i | j << 8) : (j | i << 8);   // bytes 33, 34
@@ -89,32 +90,33 @@ void sample_matrix(sycl::queue& q, const std::uint8_t* rho_base, std::size_t rho
             if (count == MLKEM_N) break;
             opqc_keccak_f1600(s);   // the next block of XOF output
         }
-    });
+    }};
 }
 
-// PRF_eta(seed, N) (Equation 4.3) for the polynomials first .. first + count - 1 of
-// each operation, with N = nonce0 + (polynomial - first); seed = bytes 32..63 of
-// the operation's seeds (sigma or r)
-template <class P, unsigned Eta>
-void prf(sycl::queue& q, const Workspace& ws, unsigned nonce0, unsigned first, unsigned count,
-         std::size_t n) {
-    constexpr unsigned polys = 2 * P::k + 1;
+// PRF_eta(seed, N) (Equation 4.3) for the polynomials 0 .. count - 1 of each operation, with N the
+// polynomial's index, eta = eta1 for the first eta1_count of them and eta2 for the others; seed = bytes
+// 32..63 of the operation's seeds (sigma or r). All of them in one launch: s and e of KeyGen (Algorithm 13,
+// lines 8-15: 2k of eta1), y, e1 and e2 of Encrypt (Algorithm 14, lines 9-17: k of eta1, k + 1 of eta2).
+template <class P>
+auto prf_work(const Workspace& ws, unsigned count, unsigned eta1_count, std::size_t n) {
+    constexpr unsigned polys = 2 * P::k + 1, max_eta = P::eta1 > P::eta2 ? P::eta1 : P::eta2;
     const std::uint8_t* seeds = ws.seeds;
     std::uint8_t* out_base = ws.prf;
-    for_each_item(q, n * count, [=](std::size_t t) {
+    return Items{n * count, [=](std::size_t t) OPQC_KERNEL_INLINE {
         const std::size_t op = t / count;
         const unsigned p = static_cast<unsigned>(t % count);
+        const unsigned words = 8 * (p < eta1_count ? P::eta1 : P::eta2);   // 64 eta bytes
         const std::uint8_t* seed = seeds + op * 64 + 32;
         std::uint64_t s[25];
         absorb<SHAKE256_RATE_WORDS, 4>(s, [&](unsigned i) { return load64(seed + 8 * i); });
-        pad_and_permute<SHAKE256_RATE_WORDS, 4>(s, (nonce0 + p) & 0xFF, 1, OPQC_SHAKE_SUFFIX);
-        std::uint8_t* out = out_base + (op * polys + first + p) * prf_stride<P>;
+        pad_and_permute<SHAKE256_RATE_WORDS, 4>(s, p & 0xFF, 1, OPQC_SHAKE_SUFFIX);
+        std::uint8_t* out = out_base + (op * polys + p) * prf_stride<P>;
 #pragma unroll
-        for (unsigned w = 0; w < 8 * Eta; w++) {   // 64 eta bytes
-            if (w == SHAKE256_RATE_WORDS) opqc_keccak_f1600(s);
-            store64(out + 8 * w, s[w % SHAKE256_RATE_WORDS]);
+        for (unsigned w = 0; w < 8 * max_eta; w++) {
+            if (w == SHAKE256_RATE_WORDS && words > SHAKE256_RATE_WORDS) opqc_keccak_f1600(s);
+            if (w < words) store64(out + 8 * w, s[w % SHAKE256_RATE_WORDS]);
         }
-    });
+    }};
 }
 
 // K-PKE.KeyGen, lines 8-20 (Algorithm 13), and the key layout of
@@ -187,7 +189,7 @@ void keygen_arith(sycl::queue& q, const Workspace& ws, const std::uint8_t* coins
 //    modulus check of Section 7.2, zeros in place of both and status INVALID_PK;
 //  * Decaps (Decaps = true): the re-encryption of Algorithm 18, line 8, which
 //    compares c' with the input c and selects K' or K-bar in constant time
-//    (lines 9-11); zeros if dk failed the hash check (decaps_hash).
+//    (lines 9-11); zeros if dk failed the hash check (decaps_check_work).
 // This is the last kernel of both operations, and it writes each operation's status
 // with its outputs: an entry that no longer reads OPQC_SYCL_MLKEM_FAILED (the fill
 // before the first kernel, status_call) says that this kernel ran for that operation,
@@ -333,12 +335,11 @@ void encrypt(sycl::queue& q, const Workspace& ws, const std::uint8_t* ek_base, c
 
 // K-PKE.Decrypt (Algorithm 15): m' <- ByteEncode1(Compress1(v' - NTT^-1(s^T o NTT(u'))))
 template <class P>
-void decrypt(sycl::queue& q, const Workspace& ws, const std::uint8_t* c_base, const std::uint8_t* dk_base,
-             std::size_t n) {
+auto decrypt_work(const Workspace& ws, const std::uint8_t* c_base, const std::uint8_t* dk_base, std::size_t n) {
     using S = Sizes<P>;
     constexpr unsigned k = P::k, du = P::du, dv = P::dv;
     std::uint8_t* msg = ws.msg;
-    for_each_team(q, n, (k + 1) * MLKEM_N, [=](const Team& t) {
+    return Teams{n, (k + 1) * MLKEM_N, [=](const Team& t) OPQC_KERNEL_INLINE {
         std::uint16_t* u = t.local;                   // u', then NTT(u')   (k polynomials)
         std::uint16_t* x = t.local + k * MLKEM_N;     // s^T o NTT(u'), then its NTT^-1
         const std::uint8_t* c = buffer(c_base) + t.op * S::ct;
@@ -382,7 +383,7 @@ void decrypt(sycl::queue& q, const Workspace& ws, const std::uint8_t* c_base, co
         mlkem_byte_encode8(byte, chunk, 1);
         if (t.active) msg[t.op * 32 + g] = byte[0];
         clear_local(t, k + 1);   // NTT(u'), s^T o NTT(u')
-    });
+    }};
 }
 
 } // namespace

@@ -1,7 +1,7 @@
 // profile_stages_sycl.cpp  --  time per stage of the SYCL ML-KEM pipeline
 //
-// Compiles the backend's source itself (mlkem_sycl.cpp) to call its stages one by one, and
-// waits after each stage, so each stage's time is measured on the host. At large batch sizes
+// Compiles the backend's source itself (mlkem_sycl.cpp) to call its launches one by one (the stages that share
+// one are named together), and waits after each, so each launch's time is measured on the host. At large batch sizes
 // the waits add little; at batch size 1 they add a few microseconds per stage.
 //
 // Laptop GPUs change their clock between runs, so a comparison of two runs should compare
@@ -49,29 +49,29 @@ void profile(opqc_sycl_mlkem* ctx, std::size_t n, int trials, const char* impl) 
     const std::map<std::string, std::vector<Stage>> ops = {
             {"keygen",
              {{"G(d||k)", [&] { keygen_seed<P>(q, ws, coins, n); }},
-              {"SampleNTT", [&] { sample_matrix<P, false>(q, ws.seeds, 64, ws.matrix, n); }},
-              {"PRF", [&] { prf<P, P::eta1>(q, ws, 0, 0, 2 * P::k, n); }},
+              {"SampleNTT + PRF", [&] {
+                   together(q, sample_matrix_work<P, false>(ws.seeds, 64, ws.matrix, n),
+                            prf_work<P>(ws, 2 * P::k, 2 * P::k, n));
+               }},
               {"arithmetic", [&] { keygen_arith<P>(q, ws, coins, ek, dk, n); }},
               {"H(ek)", [&] { hash_ek<P>(q, ek, S::ek, dk + S::dk_pke + S::ek, S::dk, n); }},
               {"zeroize", [&] { zeroize_workspace(ctx, n, KEYGEN_SECRETS); }}}},
             {"encaps",
-             {{"H(ek)", [&] { hash_ek<P>(q, ek, S::ek, ws.hek, 32, n); }},
-              {"G(m||h)", [&] { encaps_seed(q, ws, coins, n); }},
-              {"SampleNTT", [&] { sample_matrix<P, true>(q, ek + 384 * P::k, S::ek, ws.matrix, n); }},
-              {"PRF", [&] {
-                   prf<P, P::eta1>(q, ws, 0, 0, P::k, n);
-                   prf<P, P::eta2>(q, ws, P::k, P::k, P::k + 1, n);
+             {{"H(ek) + G(m||h) + SampleNTT", [&] {
+                   together(q, encaps_seed_work<P>(ws, ek, coins, n),
+                            sample_matrix_work<P, true>(ek + 384 * P::k, S::ek, ws.matrix, n));
                }},
+              {"PRF", [&] { launch(q, prf_work<P>(ws, 2 * P::k + 1, P::k, n)); }},
               {"arithmetic", [&] { encrypt<P, false>(q, ws, ek, coins, c, ss, status, n); }},
               {"zeroize", [&] { zeroize_workspace(ctx, n, ENCAPS_SECRETS); }}}},
             {"decaps",
-             {{"decrypt", [&] { decrypt<P>(q, ws, c, dk, n); }},
-              {"H/G/J", [&] { decaps_hash<P>(q, ws, dk, c, status, n); }},
-              {"SampleNTT", [&] { sample_matrix<P, true>(q, ek_in_dk + 384 * P::k, S::dk, ws.matrix, n); }},
-              {"PRF", [&] {
-                   prf<P, P::eta1>(q, ws, 0, 0, P::k, n);
-                   prf<P, P::eta2>(q, ws, P::k, P::k, P::k + 1, n);
+             {{"decrypt + H(ek) check + J + SampleNTT", [&] {
+                   together(q, decrypt_work<P>(ws, c, dk, n), decaps_check_work<P>(ws, dk, n),
+                            decaps_reject_work<P>(ws, dk, c, n),
+                            sample_matrix_work<P, true>(ek_in_dk + 384 * P::k, S::dk, ws.matrix, n));
                }},
+              {"G(m'||h)", [&] { decaps_seed<P>(q, ws, dk, n); }},
+              {"PRF", [&] { launch(q, prf_work<P>(ws, 2 * P::k + 1, P::k, n)); }},
               {"arithmetic", [&] { encrypt<P, true>(q, ws, ek_in_dk, ws.msg, c, ss, nullptr, n); }},
               {"zeroize", [&] { zeroize_workspace(ctx, n, DECAPS_SECRETS); }}}},
     };

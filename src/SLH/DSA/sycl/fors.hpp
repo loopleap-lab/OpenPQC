@@ -106,7 +106,10 @@ void fors_pk(sycl::queue& q, const Workspace& ws, Keys keys, std::size_t n) {
 
 // node[0] of Algorithm 17, lines 3-19, for every FORS tree i of every signature: the leaf F(PK.seed, ADRS,
 // SIG_FORS.getSK(i)) and the path to the root with SIG_FORS.getAUTH(i), one work-item per tree, into the
-// FORS root slots
+// FORS root slots. One call of H per level: the order of node[0] and auth[j] is chosen before the call (lines
+// 12 and 15), where a call for each order makes the work-items of a warp, about half of them on each side, run
+// one after the other. (Verify became up to 16 % faster with it where H is SHA-512, 1 to 5 % for SHAKE, and no
+// faster where H is SHA-256, on an RTX 2080 SUPER.)
 template <class P>
 void verify_fors(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Keys keys, std::size_t n) {
     using Hs = Hashes<P>;
@@ -134,7 +137,13 @@ void verify_fors(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, K
             const Node<N> a = load_node<N>(auth + j * N);
             const bool even = ((index >> j) & 1) == 0;                   // 10 (public)
             adrs.set_tree_index(even ? adrs.get_tree_index() / 2 : (adrs.get_tree_index() - 1) / 2);   // 11, 14
-            node = even ? Hs::H(seed, adrs, node, a) : Hs::H(seed, adrs, a, node);   // 12: node[0] || auth[j]; 15
+            Node<N> left, right;   // 12: node[0] || auth[j]; 15: auth[j] || node[0] (one call of H for both)
+#pragma unroll
+            for (unsigned x = 0; x < N / 8; x++) {
+                left.v[x] = even ? node.v[x] : a.v[x];
+                right.v[x] = even ? a.v[x] : node.v[x];
+            }
+            node = Hs::H(seed, adrs, left, right);
         }
         store_node<N>(workspace(w.roots) + op * Sp::roots + Sp::fors_root(i), node);   // 19
     });

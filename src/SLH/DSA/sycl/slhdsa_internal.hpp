@@ -83,11 +83,11 @@ void keygen_finish(sycl::queue& q, const Workspace& ws, std::uint8_t* pk_base, s
 }
 
 // Every operation is a short sequence of kernels (the stages of the other parts) on one in-order queue, with no host wait.
-// This is the baseline (E0) of the planned optimisation experiments E1 to E6 (docs/GPU_ACCELERATION.md, Section
-// 10.6), built so that each would be a change of one stage or of the sequence in sign() / verify(), as a
-// compile-time macro OPENPQC_SLHDSA_SYCL_<NAME>, each byte-identical. Where each would go is said at Layers
-// (E1), TREE_TEAM (E2), Hashes (E3), Keys (E4), verify (E5) and sign (E6), with the hypotheses from the GPU
-// literature that it tests in parentheses (docs/catalog/SLH-DSA.md, Section 10.6).
+// It is built so that each of the optimisation experiments E1 to E6 (docs/GPU_ACCELERATION.md, Section 10.6) is
+// a change of one stage or of the sequence in sign() / verify(). E5 is part of the library: Verify's teams
+// (verify_ht) and one call of H per level (verify_fors). Where each of the others would go is said at Layers
+// (E1), TREE_TEAM (E2), Hashes (E3), Keys (E4) and sign (E6), with the hypotheses from the GPU literature that
+// it tests in parentheses (docs/catalog/SLH-DSA.md, Section 10.6).
 
 // Called after every stage with the stage's name: the stage profiler (bench/gpu) waits there and takes the
 // time
@@ -154,12 +154,12 @@ void sign(sycl::queue& q, const Workspace& ws, std::uint8_t* sig, Keys keys, Mes
     probe("WOTS+ signatures");
 }
 
-// Verify (Algorithm 20, lines 4-18) of n signatures under `keys` (public keys), the results into status. For
-// experiment E5 (H8, H9): verify() is message_digest, verify_fors and verify_ht; a team per signature would
-// replace verify_ht.
+// Verify (Algorithm 20, lines 4-18) of n signatures under `keys` (public keys), the results into status, with
+// `team` work-items per signature in the hypertree (verify_ht: at most len, and at most group_most, the largest
+// work-group to use). Experiment E5 (H8, H9) gave verify_ht its teams and verify_fors its one call of H per level.
 template <class P, class Probe = NoProbe>
 void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Keys keys, MessageForm form,
-            std::int32_t* status, std::size_t n, Probe probe = {}) {
+            std::int32_t* status, std::size_t n, unsigned team, unsigned group_most, Probe probe = {}) {
     if constexpr (P::family == HashFamily::sha2) {
         seed_states<P>(q, ws, keys, keys.stride ? n : 1);
         probe("PK.seed states");
@@ -168,7 +168,7 @@ void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Keys k
     probe("H_msg");
     verify_fors<P>(q, ws, sig, keys, n);                                 // 17: fors_pkFromSig, lines 1-19
     probe("FORS roots");
-    verify_ht<P>(q, ws, sig, keys, status, n);                           // 17 (lines 21-24), 18
+    verify_ht<P>(q, ws, sig, keys, status, n, team, group_most);         // 17 (lines 21-24), 18
     probe("hypertree");
 }
 

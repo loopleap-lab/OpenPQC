@@ -160,9 +160,9 @@ void sign_commit(sycl::queue& q, const Workspace& ws, const std::uint32_t* list,
 
 // Sign: c~ <- H(mu || w1Encode(w1), lambda/4) (Algorithm 7, line 15), written to the start
 // of the attempt's signature (line 33), and c <- SampleInBall(c~) (line 16)
-template <class P, bool InStep = false>
+template <class P>
 void sign_challenge(sycl::queue& q, const Workspace& ws, const std::uint32_t* list, unsigned spec,
-                    std::size_t slots, unsigned ball_bytes = 0) {
+                    std::size_t slots) {
     using S = Sizes<P>;
     constexpr unsigned words = 8 + S::w1 / 8;
     const Workspace w = ws;
@@ -177,7 +177,7 @@ void sign_challenge(sycl::queue& q, const Workspace& ws, const std::uint32_t* li
         std::uint8_t* c_tilde = w.sig + slot * sig_stride<P>;
 #pragma unroll
         for (unsigned i = 0; i < S::ctilde / 8; i++) store64(c_tilde + 8 * i, s[i]);
-        sample_in_ball<P, InStep>(w.c + slot * MLDSA_N, c_tilde, ball_bytes);
+        sample_in_ball<P, false>(w.c + slot * MLDSA_N, c_tilde, 0);
     });
 }
 

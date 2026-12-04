@@ -42,12 +42,6 @@
 #include "openpqc/openpqc.hpp"
 #include "openpqc/sycl.h"
 #include "openpqc/sycl.hpp"
-#if defined(OPENPQC_GPU_API_TEST_EXPERIMENTS)   // test_gpu_api_experiments (gpu_api_variant3), on the testing library
-#include "ML/DSA/sycl/openpqc_mldsa_sycl.h"
-#include "ML/KEM/sycl/openpqc_mlkem_sycl.h"
-#include "SLH/DSA/sycl/openpqc_slhdsa_sycl.h"
-#include "test_experiment.hpp"
-#endif
 
 namespace {
 
@@ -731,18 +725,6 @@ void test_cxx(int index) {
 } // namespace
 
 int main(int argc, char** argv) {
-#if defined(OPENPQC_GPU_API_TEST_EXPERIMENTS)   // every context of the three backends on the variant of its variable
-    using openpqc_test::start_on_experiment;
-    if (!start_on_experiment("OPENPQC_MLKEM_SYCL_EXPERIMENT", "openpqc_mlkem_sycl",
-                             opqc_sycl_mlkem_testing_set_initial_experiment,
-                             opqc_sycl_mlkem_testing_set_any_device) ||
-        !start_on_experiment("OPENPQC_MLDSA_SYCL_EXPERIMENT", "openpqc_mldsa_sycl",
-                             opqc_sycl_mldsa_testing_set_initial_experiment,
-                             opqc_sycl_mldsa_testing_set_any_device) ||
-        !start_on_experiment("OPENPQC_SLHDSA_SYCL_EXPERIMENT", "openpqc_slhdsa_sycl",
-                             opqc_sycl_slhdsa_testing_set_initial_experiment))
-        return 1;
-#endif
     const int count = openpqc_gpu_device_count();
     if (count == 0) {
         std::printf("no SYCL device: skipped\n");

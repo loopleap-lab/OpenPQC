@@ -163,44 +163,26 @@ its contract with the module's state; `core_sycl` (the helpers the backends shar
 (skipped without one). Without the label, `sycl_exports` checks that the shared `openpqc_sycl` exports the GPU API
 (`openpqc_gpu_*`) and nothing else, with `openpqc_sycl_testing` as the control (Linux).
 
-A build with `OPENPQC_PERF_EXPERIMENTS` adds `mlkem_sycl_variant1` to `mlkem_sycl_variant3` and `gpu_api_variant3`
-(`mlkem_sycl` and `gpu_api` on the launch variants of ML-KEM's backend, chosen with `OPENPQC_MLKEM_SYCL_EXPERIMENT`)
-and `mlkem_sycl_variants` (every variant against the library's launches, byte for byte). For ML-DSA it adds
-`mldsa_sycl_variant1` to `mldsa_sycl_variant3` (`mldsa_sycl` on the backend's variants, chosen with
-`OPENPQC_MLDSA_SYCL_EXPERIMENT`, which `gpu_api_variant3` sets too), `mldsa_sycl_in_step` (the two functions of
-variant 2 against the scheme's on the host, for millions of well-formed and malformed hints and of challenges; no
-device) and `mldsa_sycl_variants` (every variant against the library's kernels, byte for byte, with a refused key and
-signatures whose hints are changed in six ways). For SLH-DSA it adds
-`slhdsa_sycl_variant1` to `slhdsa_sycl_variant3` (`slhdsa_sycl` on the variants of Verify, chosen with
-`OPENPQC_SLHDSA_SYCL_EXPERIMENT`, which `gpu_api_variant3` sets too) and `slhdsa_sycl_variants` (every variant and
-team size against the CPU library's verdicts). The three variables are the tests' own: the test program reads its
-variable and gives the variant to the backend's testing interface before it creates a context
-(`gpu/test_experiment.hpp`), and a value that is no variant fails the test; the library reads none of them.
-`gpu_api_variant3` is `test_gpu_api` built once more on `openpqc_sycl_testing`, which exports those interfaces. In
-such a build the fault-injection tests compile the backends with their variants and run their cases on each of them:
-the launches that the variants' stages shape themselves go through two helpers of Core (`launch_kernel`,
-`launch_command_group`), which the tests count, leave out and make throw as they do `for_each_item` and
-`for_each_team`; SLH-DSA's verification cases take a call of three of Verify's own launches where a variant has
-them. Where the backend has create's self-test, they also check that it launched every kernel that KeyGen and the
-two other operations then launch on any variant, at sizes on both sides of those at which a variant changes kernels.
+`mldsa_sycl_in_step` checks the two functions that ML-DSA's Verify takes in step in larger launches against the
+scheme's on the host, for millions of well-formed and malformed hints and of challenges (no device). A build with
+`OPENPQC_PERF_EXPERIMENTS` and the benchmarks adds `slhdsa_sycl_teams` (SLH-DSA's Verify with every team size and
+smaller work-group limits against the CPU library's verdicts). The fault-injection tests count the launches that
+hold several stages' work, or that a stage shapes itself (two helpers of Core, `launch_kernel` and
+`launch_command_group`), leave them out and make them throw as they do `for_each_item` and `for_each_team`;
+ML-DSA's run their cases on three launch shapes (shared, as small calls have them; launches of their own and shared,
+both with the in-step kernels), and SLH-DSA's verification cases take a call of three of Verify's own launches. Where
+the backend has create's self-test, they also check that it launched every kernel that KeyGen and the two other
+operations then launch, at sizes on both sides of those at which a backend changes kernels.
 
-A context takes the variants on every GPU, whatever its vendor; on a device that is no GPU it keeps the
-library's kernels in place of ML-KEM's side-by-side launches and of ML-DSA's variants
-([bench](../bench/README.md#the-launch-variants-on-a-device)). ML-KEM's and ML-DSA's fault-injection tests run the
-cases of the variants that a context of each device takes, and check that rule (case "device rule": what a context
-keeps of each variant on this device, and everything after the testing interface that lifts the rule). The tests
-that run on a variant lift it, as the programs behind `mlkem_sycl_variants` and `mldsa_sycl_variants` do, so that
-they test the variant on every device there is.
-
-`gpu_kernel_branches` (such a build, for an NVIDIA GPU) reads the PTX of the kernels as the compiler made them:
+`gpu_kernel_branches` (for an NVIDIA GPU) reads the PTX of the kernels as the compiler made them:
 `scripts/check_kernel_branches.py` finds every branch whose condition comes from device memory, every load or store
-whose address does and every division with such an operand, and `scripts/kernel_branches.policy` holds each kernel
-of a variant to the library's kernels with the same work (no finding that they lack; none at all for work that is
-new and secret). A kernel without a line in the policy fails the test. DPC++: the script links the GPU library once
-more to keep the PTX, which takes as long as the library's own link and needs no device. AdaptiveCpp generates PTX
-when a kernel first runs on an NVIDIA GPU: the script runs the programs of the `*_sycl_variants` tests and reads
-the kernels that ran (skipped without such a GPU). The PTX is what the compiler hands to `ptxas`; the machine code
-is not read.
+whose address does and every division with such an operand, and `scripts/kernel_branches.policy` holds the kernels of
+stages that share a launch, and others that handle secrets, to the kernels with the same work or to the findings that
+their line names (none for work that is secret alone). A kernel without a line in the policy fails the test. DPC++:
+the script links the GPU library once more to keep the PTX, which takes as long as the library's own link and needs
+no device. AdaptiveCpp generates PTX when a kernel first runs on an NVIDIA GPU: the script runs `mlkem_sycl` and
+`mldsa_sycl` and reads the kernels that ran (skipped without such a GPU). The PTX is what the compiler hands to
+`ptxas`; the machine code is not read.
 
 ## CI presets
 

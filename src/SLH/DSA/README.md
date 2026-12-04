@@ -30,7 +30,7 @@ lines. The GPU backend is built from the same math core.
 | [`sycl/wots.hpp`](sycl/wots.hpp), [`sycl/xmss.hpp`](sycl/xmss.hpp), [`sycl/hypertree.hpp`](sycl/hypertree.hpp), [`sycl/fors.hpp`](sycl/fors.hpp) | GPU backend, SYCL 2020 | The stages of Sections 5 to 8: WOTS+, XMSS with the tree stage, the hypertree's verification, FORS |
 | [`sycl/crypto_functions.hpp`](sycl/crypto_functions.hpp), [`sycl/address.hpp`](sycl/address.hpp) | GPU backend, SYCL 2020 | The hash functions of Section 11 with PRF_msg and H_msg; ADRS, n-byte values, keys and positions in the hypertree |
 | [`sycl/workspace.hpp`](sycl/workspace.hpp), [`sycl/pct.hpp`](sycl/pct.hpp) | GPU backend, SYCL 2020 | The device workspace, the sections each operation uses and the shape of the launches; KeyGen's pair-wise consistency test |
-| [`sycl/experiments.hpp`](sycl/experiments.hpp), [`sycl/self_test.hpp`](sycl/self_test.hpp) | GPU backend, SYCL 2020 | The variants of Verify of builds with `OPENPQC_PERF_EXPERIMENTS` ([Experiments](#experiments)); the inputs and known answers of create's self-test |
+| [`sycl/self_test.hpp`](sycl/self_test.hpp) | GPU backend, SYCL 2020 | The inputs and known answers of create's self-test |
 | [`CMakeLists.txt`](CMakeLists.txt) | Build | The library's objects, the testing interfaces' objects, the test libraries and the GPU backend ([Build](#build)) |
 
 The math core and the scheme layer are header-only. SHA-256 and SHA-512 (with the word-level compression that the CPU
@@ -406,8 +406,8 @@ for its fail-closed fill (in the GPU API, every refused or failed call waits for
 
 ### Design
 
-The baseline, called E0 ([Experiments](#experiments)), is a staged pipeline on one in-order queue, with no host wait
-inside a call other than the copy of each launch's coins in the randomized calls:
+The baseline, called E0 ([Experiments](#experiments)), with the Verify of experiment E5, is a staged pipeline on one
+in-order queue, with no host wait inside a call other than the copy of each launch's coins in the randomized calls:
 
 - **KeyGen** (5 kernels, 4 for SHAKE): the PK.seed states (SHA2 sets, one work-item per key), the WOTS+ chains of the
   top tree (one work-item per chain: PRF, then 15 F), the WOTS+ public keys (one work-item per leaf: T_len), the tree
@@ -420,9 +420,12 @@ inside a call other than the copy of each launch's coins in the randomized calls
   does, so the WOTS+ chains of all leaves of all d layers' trees, their public keys and the d trees of every signature
   are built at once; finally the base-w digits of each layer's message and the d WOTS+ signatures, whose chains are
   computed again up to their digits (one work-item per chain).
-- **Verify** (4 kernels, 3 for SHAKE): the PK.seed states, H_msg, the k FORS roots (one work-item per tree), and the
-  hypertree (one work-item per signature: T_k, then the d layers one after the other, then the comparison with
-  PK.root).
+- **Verify** (4 kernels, 3 for SHAKE): the PK.seed states, H_msg, the k FORS roots (one work-item per tree, one call
+  of H per level), and the hypertree: a team of work-items per signature (one per chain of a layer, or 16, 8 or 4,
+  from the launch's size) shares out the WOTS+ chains of each layer, longest first, each work-item with its chains in
+  one loop; then one of them computes T_len, the path and the digits of the next layer's message; at the end the
+  comparison with PK.root. A launch of Verify holds as many signatures as the workspace has room for in Verify's own
+  sections, not max_batch: most of the workspace is Sign's (E5, [Experiments](#experiments)).
 - **Tree stages** run a team of min(2^height, 128) work-items per tree. Each work-item first reduces its own block of
   leaves in place in the workspace (the s-set FORS trees, 64–512 KiB, do not fit into local memory), then the team
   reduces the block roots level by level in local memory (at most about 8 KiB per work-group; `create` checks it
@@ -669,13 +672,11 @@ fails; point `TMPDIR` at a disk then.
   the test broken in several ways, among them one pair left out beside a good pair of its launch, in the first and in
   a middle launch (must give -6 with every key and the workspace zero). `_nopct` tests the backend as the library
   builds it: in ordinary SYCL builds without the two, in FIPS builds with `OPENPQC_FIPS140_3` alone, which must turn
-  both on (the test fails otherwise and runs the self-test and KeyGen cases on that backend). In a build with
-  Verify's variants (`OPENPQC_PERF_EXPERIMENTS`; [Experiments](#experiments)) both compile the backend with them and
-  run the verification cases on each of the four (the library's launches and the three variants): a variant with
-  Verify's own launch size holds 40 to 120 signatures of these two sets in a launch of a context of max_batch 2, and
-  its cases verify two such launches and one signature more, the oracle's five in turn, so that a launch can be left
-  out or thrown between others; with create's self-test they also check that it launched every kernel that KeyGen,
-  signing and verification then launch on any variant. `_sticky` runs with a
+  both on (the test fails otherwise and runs the self-test and KeyGen cases on that backend). Verify's own launch
+  size holds 40 to 120 signatures of these two sets in a launch of a context of max_batch 2: the verification cases
+  verify two such launches and one signature more, the oracle's five in turn, so that a launch can be left out or
+  thrown between others; with create's self-test they also check that it launched every kernel that KeyGen, signing
+  and verification then launch. `_sticky` runs with a
   real CUDA illegal-address fault in a process of its own (skipped without an NVIDIA device).
 
 `tests/gpu/test_slhdsa_sycl` checks every SYCL device against the CPU library, which computes every expected value
@@ -760,11 +761,11 @@ three versions of the test, and 7 of 8 further hardening mutants passed it (no w
 0, the lock taken out of verification or KeyGen); the wipe and the fail-closed paths are checked by
 `slhdsa_sycl_faults`, which reads the workspace and the status back, and the coin draw by the coin checks above (a
 mutant of the coin draw fails them), but the other hardening mutants have not been run against the current tests.
-Three mutants of the variants of Verify (a scratch copy of the backend in a build with them, RTX 2080 SUPER,
-DPC++) all fail `slhdsa_sycl_faults`: the wipe of one of Verify's own sections left out (the control of both
-variants with their own launch size: the workspace is not zero), a variant's launch loop that returns 0 on a context
-that has failed (the throw case: 18 checks, the first launch's verdicts left in status), and a self-test without its
-verification on the variants (the kernels: 13 launched by the self-test, 15 by the calls).
+Three mutants of Verify's own launches, run while they were variants of an experiment build (a scratch copy of the
+backend, RTX 2080 SUPER, DPC++), all failed `slhdsa_sycl_faults`: the wipe of one of Verify's own sections left out
+(the control: the workspace is not zero), a launch loop that returns 0 on a context that has failed (the throw case:
+18 checks, the first launch's verdicts left in status), and a self-test that did not verify on them (the kernels: 13
+launched by the self-test, 15 by the calls).
 
 ## Performance
 
@@ -946,7 +947,7 @@ share of the time, with the stage's efficiency against the roof):
   WOTS+ signatures (44–53 %, 4.1–10.1 % of f-set Sign: a warp runs as long as its largest digit), and the XMSS trees
   (22–73 %, under 1 % of the time).
 - **KeyGen:** the WOTS+ chains take 92.0–98.5 % (96–101 %).
-- **Verify:** the hypertree takes 97.0–99.5 % of the time, at 2 % (s sets, batch 64) and 13–14 % (f sets, batch 512)
+- **Verify (E0's, one work-item per signature, which E5's teams replaced):** the hypertree takes 97.0–99.5 % of the time, at 2 % (s sets, batch 64) and 13–14 % (f sets, batch 512)
   of its roof: one work-item per signature runs 2,000–9,000 dependent hash calls, and batch 512 puts only one warp on
   each SM.
 - **Batch 1:** the stages that run one work-item per signature weigh in: for the SHA2 f sets, R and H_msg take
@@ -1039,13 +1040,13 @@ in series, reaches 0–2 % of its roof at batches up to 64 and 51–57 % at 4096
 stages are below the roof for structural reasons (small FORS trees, WOTS+ signatures that wait for their longest
 chain).
 
-**E1–E6: planned; only E5 has a first form (after the table).** The optimisation experiments were deferred; none of
-the other variants exists in the code. E0 is built so that each would be a compile-time variant of one stage or of the sequence of stages (the stages take a
+**E1–E6: planned; E5 is part of the library (after the table).** The other optimisation experiments were deferred;
+none of them exists in the code. E0 is built so that each would be a compile-time variant of one stage or of the sequence of stages (the stages take a
 range of layers, every hash call is in `Hashes<P>`, the team size of the tree stages is the macro
 `OPENPQC_SLHDSA_SYCL_TREE_TEAM`, the one-key calls pass the key with stride 0, and every operation takes a probe for
 the stage profiler). The gains below are **estimates**, from E0's stage profile (DPC++ RTX, Sign at f batch 512 and s
-batch 64), the hash-call counts and estimates from the GPU literature, in the order E0 recommends; apart from E5's
-first form, none of them has been measured:
+batch 64), the hash-call counts and estimates from the GPU literature, in the order E0 recommends; apart from E5,
+none of them has been measured:
 
 | Experiment | What would change | Expected effect (estimate) |
 |---|---|---|
@@ -1063,31 +1064,32 @@ lanes folded and only n/8 output lanes in the last round. With its FORS trees at
 Sign for SHA2-192f, 2.4 % for SHAKE-192f, 3.5 % for SHA2-256f and 0.9 % for SHAKE-256f. E6 with a Verify at its
 roof: 5.1–5.7 %, 2.6 % and 0.1 %.
 
-**E5, a first form (experiment builds only).** A build with `OPENPQC_PERF_EXPERIMENTS` holds two variants of Verify,
-which a context runs after `opqc_sycl_slhdsa_set_experiment` (`sycl/openpqc_slhdsa_sycl.h`): a launch that holds as
-many signatures as the workspace has room for in Verify's own sections, and a team of work-items per signature
-(one per chain, or 16, 8 or 4, from the launch's size), each with its chains of a layer in one loop. Both give the
-CPU library's verdicts for all twelve sets (`slhdsa_sycl_variant1`–`3`, `slhdsa_sycl_variants`). Run on one other
-machine only: an RTX 2080 SUPER under DPC++ (all twelve sets) and, for sets 1 and 12, under AdaptiveCpp on that
-card and on its OpenMP host device. With DPC++, for SHA2-128f and SHA2-128s, kernels only, in contexts of the
-GPU API's default `max_batch`: one signature in 1.40 ms and 0.54 ms (the library: 10.1 ms and 3.04 ms), 232 k and
-655 k per second at 512 signatures (13.4 k and 5.3 k), and 529 k per second at 12,000 SHA2-128f and 1.57 M at
-32,768 SHA2-128s signatures. The team sizes are fitted to that card. Every device takes both variants; on
-AdaptiveCpp's OpenMP host device a team per signature made the verification of one signature 6 to 11 % slower, and
-calls of 32 and more several times faster
-([bench](../../../bench/README.md#the-launch-variants-on-a-device)). The copies are not overlapped by the
-library, and KeyGen's pair-wise consistency test keeps the library's Verify. `slhdsa_sycl_faults` runs its
-verification cases on every variant, with a call of three of Verify's own launches where a variant has them, and
-create's self-test, where a build has it, verifies a second time on the variants.
+**E5, Verify's teams and launch size (part of the library).** A launch of Verify holds as many signatures as the
+workspace has room for in Verify's own sections (`opqc_sycl_slhdsa_verify_batch`, `sycl/openpqc_slhdsa_sycl.h`), and
+every signature gets a team of work-items (one per chain, or 16, 8 or 4, from the launch's size: `team_for`,
+`sycl/hypertree.hpp`), each with its chains of a layer in one loop; the FORS roots take one call of H per level. They
+were measured first as two variants of an experiment build, which both gave the CPU library's verdicts for all twelve
+sets: on an RTX 2080 SUPER under DPC++ (all twelve sets) and, for sets 1 and 12, under AdaptiveCpp on that card and on
+its OpenMP host device. With DPC++, for SHA2-128f and SHA2-128s, kernels only, in contexts of the GPU API's default
+`max_batch`: one signature in 1.40 ms and 0.54 ms (E0: 10.1 ms and 3.04 ms), 232 k and 655 k per second at 512
+signatures (13.4 k and 5.3 k), and 529 k per second at 12,000 SHA2-128f and 1.57 M at 32,768 SHA2-128s signatures; on
+an H100 (the campaign of December 2026), 4 to 25 times E0 at every size measured. The team sizes are fitted to the
+RTX 2080 SUPER. On AdaptiveCpp's OpenMP host device a team per signature made the verification of one signature 6 to
+11 % slower, and calls of 32 and more several times faster
+([bench](../../../bench/README.md#the-launch-variants-on-a-device)). The copies are not overlapped by the library.
+`slhdsa_sycl_teams` (a build with `OPENPQC_PERF_EXPERIMENTS` and the benchmarks) checks every team size, and smaller
+work-group limits, against the CPU library's verdicts (`bench/gpu/exp_slhdsa_verify_sycl.cpp`, which also times
+them).
 
 ## Limits
 
-- **The optimisation experiments E1–E4 and E6 have not been run**, and E5 only as the variants of Verify in
-  experiment builds ([Experiments](#experiments)); the library's GPU code is the E0 baseline.
+- **The optimisation experiments E1–E4 and E6 have not been run**; the library's GPU code is the E0 baseline with
+  E5's Verify ([Experiments](#experiments)).
 - **The GPU figures are those of an earlier version of the backend** and have not been measured again
   ([Performance](#performance)).
-- **GPU verification at small batches** is slower than one CPU core (one work-item per signature, the d layers in
-  series); E5 addresses it.
+- **GPU verification at small batches** was slower than one CPU core with E0 (one work-item per signature, the d
+  layers in series); E5's teams made one signature 6 to 7 times faster, and the comparison with the CPU has not been
+  measured again.
 - **Constant time on the GPU** is a property of the source, not tested; what the CUDA driver keeps of the coin
   transfers is beyond the library's reach ([SECURITY.md](../../../SECURITY.md#known-issues)).
 - **No create self-test and no pair-wise consistency test after GPU KeyGen in the ordinary build**, and the keys that

@@ -164,15 +164,13 @@
  * device, a KeyGen, a deterministic signature, and the verification of that
  * signature and of a tampered copy, of fixed inputs. It costs one call of each, and
  * on a device whose code is compiled at run time (Intel GPUs, AdaptiveCpp) that
- * compilation happens in create. In a build with the variants (Experiments, below),
- * on a device that takes them, five more runs follow, so that the test has launched
- * every kernel that a call of the context can, on whatever variant: with shared launches; with
+ * compilation happens in create. Five more runs follow, so that the test has launched
+ * every kernel that a call of the context can (Launches, below): with shared launches; with
  * the hints and c in step as well, and with the hints alone; and with those in
  * launches that are not shared. In a call the size of a launch decides between
  * these; the test's launches are of one and two operations, and each run sets what
- * the size would decide. A run makes the key pair and the signature again only
- * where their kernels are other ones (one more key pair, two more signatures,
- * five more verifications of the two). Create zeroizes the whole workspace after the
+ * the size would decide. A run makes the key pair again only where its kernels are
+ * other ones (one more key pair, five more verifications of the two). Create zeroizes the whole workspace after the
  * self-test, so that a new context holds none of its values (they are public, but
  * lie in sections that hold secrets otherwise); a context that fails there gives -2
  * and no context.
@@ -254,33 +252,18 @@ OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_set_speculation(opqc_sycl_mldsa 
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_sign_stats(const opqc_sycl_mldsa *ctx, size_t *rounds,
                                                            size_t *attempts);
 
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-/* Experiments (a build with OPENPQC_PERF_EXPERIMENTS): the kernels of the context's later calls, a sum of
- *   1  stages that need nothing of each other share a launch (KeyGen 4 launches for 5; Verify 3 for 5; Sign 2
- *      for 4 before its rounds), in the launches of a size at which that gained where it was measured: of up to
- *      16 operations per compute unit of the device; Verify of 4 signatures or more only together with 2
- *   2  Verify unpacks the hints (in launches of 4 signatures or more), and Verify and Sign's rounds sample c (of
- *      48 work-items or more), in the same passes for every input and in registers, so that the work-items of
- *      a warp stay in step
- * and 0 for the library's kernels, with which a context starts. On GPU devices only, of any vendor: a context
- * on another device keeps the library's kernels (a CPU device was slower with the variants), and the call
- * still returns 0. KeyGen's pair-wise consistency test keeps the library's kernels. Every variant gives the
- * same bytes, and its kernels have passed create's self-test where a build has it (Self-test). Returns 0, or
- * -1 for NULL or another variant. */
-OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa *ctx, unsigned variant);
-/* Testing interfaces of the experiments. set_initial_experiment: the variant (0 to 3) that the contexts which
- * the process creates from now on start with, in place of 0, so that a test program runs all its contexts on
- * a variant. The contexts that exist keep theirs. Returns 0, or -1 for another value. set_any_device: whether
- * the contexts that the process creates from now on take the variants on a device that is no GPU too (any !=
- * 0): for the programs that measure the variants on a device (bench/measure_variants.py) and for tests of the
- * variants on every device. The contexts that exist keep what they take. set_ball_bytes: the bytes of H's
- * output that SampleInBall may take in the passes of 2 before it starts again with the scheme's function, at
- * most 128, with which a context starts; 0 for 128. Fewer make inputs take that way that otherwise never do.
- * Returns 0, or -1 for NULL or more than 128. */
-OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_testing_set_initial_experiment(unsigned variant);
-OPENPQC_API void opqc_sycl_mldsa_testing_set_any_device(int any);
+/* Launches. Stages that need nothing of each other share a launch while a call is small (KeyGen 4 launches for
+ * 5, Verify 3 for 5), in launches of up to 16 operations per compute unit of the device, where that gained where
+ * it was measured; Verify of 4 signatures or more only with the hints in step. Verify unpacks the hints (in
+ * launches of 4 signatures or more) and samples c (of 48 or more) in the same passes for every input and in
+ * registers, so that the work-items of a warp stay in step. Sign keeps a launch per stage and the scheme's
+ * SampleInBall. Every kind of launch gives the same bytes, on every device, and its kernels pass create's self-test
+ * where a build has it (Self-test).
+ *
+ * Testing interface: the bytes of H's output that the in-step SampleInBall of the context's later calls may take
+ * before it starts again with the scheme's function, at most 128, with which a context starts; 0 for 128. Fewer
+ * make inputs take that way that otherwise never do. Returns 0, or -1 for NULL or more than 128. */
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_testing_set_ball_bytes(opqc_sycl_mldsa *ctx, unsigned ball_bytes);
-#endif
 
 OPQC_MUST_CHECK OPENPQC_API int opqc_sycl_mldsa_keypair_derand(opqc_sycl_mldsa *ctx, uint8_t *pk, uint8_t *sk,
                                                                const uint8_t *seeds, size_t n);

@@ -54,14 +54,13 @@
 //              pair only (the second is never written), and the same in chunk 2, a middle chunk. Each:
 //              OPENPQC_ERR_PCT, pk and sk of all 5 pairs zero, nothing of the test left in the workspace, and the
 //              context has not failed (the next call gives the CPU's keys)
-// In a build with OPENPQC_PERF_EXPERIMENTS, which compiles the backend with the variants of Verify, the four cases
-// at the top run on each of the four: the library's launches and the three variants. A variant with Verify's own
-// launch size holds some 40 to 120 signatures in a launch of a context of max_batch 2: its cases verify two such
-// launches and one signature more, the oracle's five in turn (Fixture), so that "chunk" above reads "launch". The
-// launch that a variant's stage shapes itself goes through Core's launch_kernel, renamed and counted as the others.
+// Verify's launches hold as many signatures as its own sections have room for in the workspace, some 40 to 120 in
+// a context of max_batch 2: the cases verify two such launches and one signature more, the oracle's five in turn
+// (Fixture), so that "chunk" above reads "launch" for verification. The launch that verify_ht shapes itself (its
+// teams) goes through Core's launch_kernel, renamed and counted as the others.
 // With the self-test of create:
-//   kernels    the kernels that keypair_derand, sign_derand and verify launch on every variant are all among those
-//              that create's self-test launched (a kernel: the type of its function)
+//   kernels    the kernels that keypair_derand, sign_derand and verify launch are all among those that create's
+//              self-test launched (a kernel: the type of its function)
 // test_slhdsa_sycl_faults_nopct compiles the backend without a definition of the test's own, as the library is
 // built: in an ordinary build with neither test, and it runs the cases above them and says by name that the
 // others do not apply (create there launches no kernel, and leaves the workspace zero); in FIPS 140-3 mode with
@@ -156,8 +155,8 @@ void counted_for_each_team(sycl::queue& q, std::size_t n, std::size_t local_word
     if (Launches::admit(n)) for_each_team<Word, TeamSize, TeamsPerGroup>(q, n, local_words, f);
 }
 
-// The launches that the variants' stages shape themselves (Verify's teams of a size chosen at run time): counted,
-// left out and thrown as the others; there is no one operation to run them without (shrink_at)
+// The launches that a stage shapes itself (verify_ht: teams of a size chosen at run time): counted, left out and
+// thrown as the others; there is no one operation to run them without (shrink_at)
 template <class Kernel>
 void counted_launch_kernel(sycl::queue& q, std::size_t work_items, std::size_t group, Kernel kernel) {
     std::size_t none = 0;
@@ -258,10 +257,6 @@ int failures = 0;
 constexpr std::int32_t INVALID = OPENPQC_ERR_INVALID_SIGNATURE;
 constexpr std::int32_t UNTOUCHED = 0x5A5A5A5A;   // a host buffer that no copy reached
 constexpr std::size_t OPS = 5, BATCH = 2, CHUNKS = 3, PH_BYTES = 32;   // PH: SHA2-256
-// The variant of Verify that Fixture gives its context: 0, the library's launches, or, in a build with
-// OPENPQC_PERF_EXPERIMENTS, 1 to 3 (SLH/DSA/sycl/experiments.hpp: 1 Verify's own launch size, 2 a team of
-// work-items per signature)
-unsigned VARIANT = 0;
 
 // The CPU library of one set
 struct Cpu {
@@ -388,11 +383,11 @@ std::string show(const Status& s) {
     return "[" + r + "]";
 }
 
-// A context of the set (max_batch 2) on the device, on the variant that the cases run on (VARIANT), with the batch
-// in device memory: `ops` signatures, the oracle's five in turn, which a verification call takes in CHUNKS
-// launches of `launch`, `launch` and 1. The library's launches hold max_batch signatures (ops = 5, the oracle's);
-// a variant with Verify's own launch size holds as many as its sections have room for in the workspace, and its
-// call is that much larger, so that it has three launches too.
+// A context of the set (max_batch 2) on the device, with the batch in device memory: `ops` signatures, the
+// oracle's five in turn, which a verification call takes in CHUNKS launches of `launch`, `launch` and 1. Verify's
+// launches hold as many signatures as its own sections have room for in the workspace (opqc_sycl_slhdsa_
+// verify_batch), more than max_batch, and its call is that much larger than the oracle's five, so that it has
+// three launches too.
 struct Fixture {
     opqc_sycl_slhdsa* ctx = nullptr;
     std::uint8_t *sig = nullptr, *pk = nullptr, *msg = nullptr, *ph = nullptr, *sk = nullptr, *seeds = nullptr;
@@ -406,12 +401,9 @@ struct Fixture {
         const Cpu& c = *o.cpu;
         CHECK(opqc_sycl_slhdsa_create(&ctx, c.id, BATCH, device) == 0);
         if (!ctx) return;
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-        CHECK(opqc_sycl_slhdsa_set_experiment(ctx, VARIANT) == 0);
         launch = opqc_sycl_slhdsa_verify_batch(ctx);
-        CHECK(launch >= BATCH && ((VARIANT & 1) != 0) == (launch > BATCH));
+        CHECK(launch > BATCH);
         ops = (CHUNKS - 1) * launch + 1;
-#endif
         const auto alloc = [&](std::size_t bytes) {
             return static_cast<std::uint8_t*>(opqc_sycl_slhdsa_malloc(ctx, bytes));
         };
@@ -843,11 +835,11 @@ void create_self_test(int device, const Oracle& o) {
 }
 
 // The self-test of create runs every kernel that a call of the context can launch: the kernels of keypair_derand
-// and sign_derand of one operation and of verify of a whole call, on each of `variants` variants of Verify, must
-// all be among those that create launched. A kernel is known by the type of its function, as the counted
-// launches see it. The count of the pairs that pass KeyGen's pair-wise consistency test is that test's own
-// kernel, not one of an operation: create's self-test makes its key pair without the test.
-void self_test_kernels(int device, const Oracle& o, unsigned variants) {
+// and sign_derand of one operation and of verify of a whole call must all be among those that create launched. A
+// kernel is known by the type of its function, as the counted launches see it. The count of the pairs that pass
+// KeyGen's pair-wise consistency test is that test's own kernel, not one of an operation: create's self-test makes
+// its key pair without the test.
+void self_test_kernels(int device, const Oracle& o) {
     const int before = failures;
     const Cpu& c = *o.cpu;
     opqc_sycl_slhdsa* probe = nullptr;
@@ -858,10 +850,9 @@ void self_test_kernels(int device, const Oracle& o, unsigned variants) {
     const std::set<std::string> tested = Launches::kernels;
     std::set<std::string> launched;
     std::size_t untested = 0, of_the_pct = 0;
-    for (unsigned v = 0; v < variants; v++) {
-        VARIANT = v;
+    {
         Fixture f(device, o);
-        if (!f.usable()) continue;
+        if (!f.usable()) return;
         Launches::reset();
         Launches::kernels.clear();
         CHECK(opqc_sycl_slhdsa_keypair_derand(f.ctx, f.out_pk, f.out_sk, f.seeds, 1) == 0);
@@ -875,16 +866,15 @@ void self_test_kernels(int device, const Oracle& o, unsigned variants) {
             }
             const bool first = launched.insert(k).second;
             if (first && tested.count(k) == 0 && untested++ < 8)
-                std::fprintf(stderr, "variant %u: a kernel that create's self-test did not launch: %s\n", v, k.c_str());
+                std::fprintf(stderr, "a kernel that create's self-test did not launch: %s\n", k.c_str());
         }
     }
-    VARIANT = 0;
     Launches::reset();
     Launches::kernels.clear();
     CHECK(!tested.empty() && !launched.empty() && untested == 0);
     report(device, o, "kernels", before,
            "create's self-test launched " + std::to_string(tested.size()) + " kernels; KeyGen, signing and "
-                   "verification on " + std::to_string(variants) + " variant(s) launched " +
+                   "verification launched " +
                    std::to_string(launched.size()) + ", of which the self-test had not run " +
                    std::to_string(untested) + (of_the_pct ? " (the count of KeyGen's pair-wise consistency test apart)" : ""));
 }
@@ -1163,31 +1153,18 @@ int main(int argc, char** argv) {
 #else
     std::printf("answers: " TEST_ABSENT ": this build of the backend has no self-test of create\n");
 #endif
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-    constexpr unsigned VARIANTS = 4;   // the library's launches and the backend's three variants of Verify
-#else
-    constexpr unsigned VARIANTS = 1;
-#endif
     for (const Cpu& c : sets) {
         const Oracle o = make_oracle(c);
         for (const int d : devices) {
-            bool ran = true;
-            for (unsigned v = 0; v < VARIANTS && ran; v++) {
-                VARIANT = v;
-                if (VARIANTS > 1) std::printf(" device %d %s: Verify's variant %u (0: the library's launches)\n", d, c.name, v);
-                long per_chunk = 0;
-                control(d, o, per_chunk);
-                ran = per_chunk > 0;
-                if (!ran) break;
-                never_run(d, o);
-                fault(d, o, per_chunk);
-                thrown(d, o, per_chunk);
-            }
-            VARIANT = 0;
-            if (!ran) continue;
+            long per_chunk = 0;
+            control(d, o, per_chunk);
+            if (per_chunk <= 0) continue;
+            never_run(d, o);
+            fault(d, o, per_chunk);
+            thrown(d, o, per_chunk);
 #if OPQC_SLHDSA_SYCL_SELF_TEST
             create_self_test(d, o);
-            self_test_kernels(d, o, VARIANTS);
+            self_test_kernels(d, o);
 #else
             create_without_self_test(d, o);
 #endif

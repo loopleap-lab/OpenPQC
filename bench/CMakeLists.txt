@@ -106,9 +106,6 @@ if(OPENPQC_HAVE_SYCL)
     target_link_libraries(profile_mldsa_stages_sycl PRIVATE openpqc_core openpqc_core_sycl ${CMAKE_DL_LIBS})
     target_compile_features(profile_mldsa_stages_sycl PRIVATE cxx_std_20)
     openpqc_sycl_sources(profile_mldsa_stages_sycl gpu/profile_mldsa_stages_sycl.cpp)
-    if(OPENPQC_PERF_EXPERIMENTS)   # with the launches of the variant (src/ML/DSA/sycl/experiments.hpp)
-        target_compile_definitions(profile_mldsa_stages_sycl PRIVATE OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    endif()
 endif()
 
 # SLH-DSA on the CPU: OpenPQC, the reference implementation (sphincsplus ref) and its AVX2 code
@@ -154,24 +151,13 @@ if(OPENPQC_PERF_EXPERIMENTS AND OPENPQC_HAVE_SYCL)
     target_link_libraries(exp_overlap_sycl PRIVATE openpqc_mlkem_sycl ${CMAKE_DL_LIBS})
     target_compile_features(exp_overlap_sycl PRIVATE cxx_std_20)
 
-    # ML-KEM with the backend's launch variants (opqc_sycl_mlkem_set_experiment), and their check against the library
-    add_executable(exp_mlkem_launch_sycl gpu/exp_mlkem_launch_sycl.cpp)
-    target_link_libraries(exp_mlkem_launch_sycl PRIVATE openpqc_mlkem_sycl ${CMAKE_DL_LIBS})
-    target_compile_features(exp_mlkem_launch_sycl PRIVATE cxx_std_20)
-
     # the same operations through the GPU API on contexts with different launch sizes, any parameter set
     add_executable(exp_launch_sycl gpu/exp_launch_sycl.cpp)
     target_link_libraries(exp_launch_sycl PRIVATE OpenPQC::sycl OpenPQC::openpqc ${CMAKE_DL_LIBS})
     target_compile_features(exp_launch_sycl PRIVATE cxx_std_20)
 
-    # ML-DSA with the backend's launch variant (opqc_sycl_mldsa_set_experiment), with the copies of several contexts
-    # overlapped, and the variant's check against the library
-    add_executable(exp_mldsa_launch_sycl gpu/exp_mldsa_launch_sycl.cpp)
-    target_link_libraries(exp_mldsa_launch_sycl PRIVATE openpqc_mldsa_sycl ${CMAKE_DL_LIBS})
-    target_compile_features(exp_mldsa_launch_sycl PRIVATE cxx_std_20)
-
-    # SLH-DSA verification with the backend's variants (opqc_sycl_slhdsa_set_experiment), and their check against
-    # the CPU library's verdicts
+    # SLH-DSA verification with every size of Verify's teams (opqc_sycl_slhdsa_testing_set_verify_team), and their
+    # check against the CPU library's verdicts
     add_executable(exp_slhdsa_verify_sycl gpu/exp_slhdsa_verify_sycl.cpp)
     target_link_libraries(exp_slhdsa_verify_sycl PRIVATE openpqc_slhdsa_sycl openpqc_slhdsa Threads::Threads
                                                          ${CMAKE_DL_LIBS})

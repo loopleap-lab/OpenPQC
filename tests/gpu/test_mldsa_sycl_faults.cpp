@@ -80,15 +80,15 @@
 //              Core's count of USM allocations as before; create: the whole workspace of the new context is zero
 //              (no value of its self-test is left in it). Without the self-test (_nopct in an ordinary build):
 //              create launches no kernel and its workspace is zero; the other cases do not apply (the test says so)
-//   variants   (a build with OPENPQC_PERF_EXPERIMENTS, which compiles the backend with its variants) every case
-//              above but self-test runs on each of five: the library's kernels, the backend's three variants, and
-//              both variants with the in-step kernels in launches of every size (on_variant), with the launches
-//              per chunk of each. The launches that the variants' stages shape themselves go through Core's
-//              launch_kernel and launch_command_group, renamed and counted as the others
-//   kernels    (with the self-test of create) the kernels that keypair_derand, sign_derand and verify launch on
-//              every variant, in calls of 1, 5 and 50 operations and of the first size that is too large for a
-//              shared launch, are all among those that create's self-test launched (a kernel: the type of its
-//              function)
+//   shapes     every case above but self-test runs on each of three launch shapes (on_shape), with the launches
+//              per chunk of each: the context's own, with which KeyGen and verification share launches in chunks
+//              as small as these; launches of their own with the hints and c in step, as calls too large to share
+//              have them; and shared launches with the hints and c in step. The launches that a stage shapes
+//              itself (several kinds of work in one: together) go through Core's launch_kernel and
+//              launch_command_group, renamed and counted as the others
+//   kernels    (with the self-test of create) the kernels that keypair_derand, sign_derand and verify launch in
+//              calls of 1, 5 and 50 operations and of the first size that is too large for a shared launch, are
+//              all among those that create's self-test launched (a kernel: the type of its function)
 //
 // Usage: test_mldsa_sycl_faults[_nopct] [devices: all (default) or indices, e.g. 2 or 0,3]
 //        test_mldsa_sycl_faults[_nopct] layout: the workspace bytes of this build of the backend, for every level
@@ -186,8 +186,8 @@ void counted_for_each_team(sycl::queue& q, std::size_t n, std::size_t local_word
     if (Launches::admit(q, n)) for_each_team<Word, TeamSize, TeamsPerGroup>(q, n, local_words, f);
 }
 
-// The launches that the variants' stages shape themselves (several kinds of work in one): counted, left out and
-// thrown as the others; there is no one operation to run them without (shrink_at)
+// The launches that a stage shapes itself (several kinds of work in one: together): counted, left out and thrown
+// as the others; there is no one operation to run them without (shrink_at)
 template <class Kernel>
 void counted_launch_kernel(sycl::queue& q, std::size_t work_items, std::size_t group, Kernel kernel) {
     std::size_t none = 0;
@@ -339,21 +339,23 @@ constexpr std::size_t OPS = 5, BATCH = 2;
 constexpr std::size_t PK = OPENPQC_MLDSA44_PUBLICKEYBYTES, SK = OPENPQC_MLDSA44_SECRETKEYBYTES, SIG = OPENPQC_MLDSA44_BYTES;
 constexpr std::int32_t INVALID = OPENPQC_ERR_INVALID_SIGNATURE;
 constexpr std::int32_t UNTOUCHED = 0x5A5A5A5A;   // a host buffer that no copy reached
-// The kernel launches per chunk of the variant that the cases run on (on_variant sets them): the library's, here,
-// or those of a variant of the backend (ML/DSA/sycl/experiments.hpp; a build with OPENPQC_PERF_EXPERIMENTS). With
-// shared launches, in chunks as small as these: KeyGen has expand_a with expand_s; verification hash_pk with
-// expand_a and the hints and c, then verify_arith with mu; signing sign_prepare with expand_a and sign_setup. The
-// in-step kernels take the place of the scheme's in the same launches. hash_pk is KeyGen's last launch, and a
-// round has the same five, on every variant.
-long KEYGEN_LAUNCHES = 5;                        // keygen_seed, expand_a, expand_s, keygen_arith, hash_pk (tr)
-long VERIFY_LAUNCHES = 5;                        // hash_pk, verify_prepare, expand_a, verify_arith, verify_final
-long SIGN_SETUP_LAUNCHES = 4;                    // sign_prepare, expand_a, sign_setup, the list
+// The kernel launches per chunk of the launch shape that the cases run on (on_shape sets them). Launches of their
+// own: KeyGen keygen_seed, expand_a, expand_s, keygen_arith, hash_pk (tr); verification hash_pk, verify_prepare,
+// expand_a, verify_arith, verify_final. Shared, as in chunks as small as these: KeyGen has expand_a with expand_s;
+// verification hash_pk with expand_a and the hints and c, then verify_arith with mu. The in-step kernels take the
+// place of the scheme's in the same launches. hash_pk is KeyGen's last launch. Signing has a launch per stage in
+// every shape: sign_prepare, expand_a, sign_setup and the list, then the same five in every round.
+long KEYGEN_LAUNCHES = 4;
+long VERIFY_LAUNCHES = 3;
+constexpr long SIGN_SETUP_LAUNCHES = 4;          // sign_prepare, expand_a, sign_setup, the list
 constexpr long ROUND_LAUNCHES = 5;               // expand_mask, sign_commit, sign_challenge, sign_respond, sign_select
-// The variant that Fixture gives its context: 0, the library's kernels; 1 to 3, the backend's variants; IN_STEP_ALL,
-// both variants with the in-step kernels in launches of every size (its hints from 1 signature, c from 1 work-item:
-// in chunks of 2 the backend would not take them)
-constexpr unsigned IN_STEP_ALL = 4;
-unsigned VARIANT = 0;
+// The launch shape that Fixture gives its context (the backend's LaunchShape): AS_CREATED, the context's own;
+// UNSHARED_IN_STEP, launches of their own with the hints and c in step, as calls too large to share have them;
+// SHARED_IN_STEP, shared launches with the hints and c in step. In step from 1 signature and 1 work-item: in chunks
+// of 2 the backend would not take them.
+enum Shape : unsigned { AS_CREATED, UNSHARED_IN_STEP, SHARED_IN_STEP, SHAPES };
+const char* const SHAPE_NAMES[SHAPES] = {"the context's own", "launches of their own, in step", "shared, in step"};
+Shape SHAPE = AS_CREATED;
 const std::uint8_t CTXSTR[] = {'f', 'a', 'u', 'l', 't', 's'};
 
 namespace gpu_ns = openpqc::mldsa::gpu;
@@ -429,12 +431,11 @@ bool raw_copy(opqc_sycl_mldsa* ctx, void* dst, const void* src, std::size_t byte
     }
 }
 
-// Gives the context the variant that the cases run on (VARIANT)
-void take_variant([[maybe_unused]] opqc_sycl_mldsa* ctx) {
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    CHECK(opqc_sycl_mldsa_set_experiment(ctx, VARIANT == IN_STEP_ALL ? 3 : VARIANT) == 0);
-    if (VARIANT == IN_STEP_ALL) ctx->experiment.hints_from = ctx->experiment.ball_from = 1;
-#endif
+// Gives the context the launch shape that the cases run on (SHAPE)
+void take_shape(opqc_sycl_mldsa* ctx) {
+    if (SHAPE == AS_CREATED) return;
+    if (SHAPE == UNSHARED_IN_STEP) ctx->shape.device_items = 0;
+    ctx->shape.hints_from = ctx->shape.ball_from = 1;
 }
 
 // A context (max_batch 2) on the device, with the inputs in device memory
@@ -451,7 +452,7 @@ struct Fixture {
         CHECK(opqc_sycl_mldsa_create(&ctx, 44, BATCH, device) == 0);
         Launches::reset();
         if (!ctx) return;
-        take_variant(ctx);
+        take_shape(ctx);
         const auto alloc = [&](std::size_t bytes) {
             return static_cast<std::uint8_t*>(opqc_sycl_mldsa_malloc(ctx, bytes));
         };
@@ -1210,53 +1211,36 @@ void self_test(int device) {
                    " launches), its workspace " + (zero ? "zero" : "NOT zero"));
 }
 
-// The cases run on one variant of the backend's kernels at a time: 0, the library's, and in a build with
-// OPENPQC_PERF_EXPERIMENTS also 1 to 3 (ML/DSA/sycl/experiments.hpp) and IN_STEP_ALL. on_variant makes `variant` the
-// one that every Fixture gives its context, and sets the launches per chunk to those of the variant as a context of
-// the device takes it (a device that is no GPU keeps the library's kernels). Returns whether such a context shares
-// launches (1), keeps the library's launches (0), or -1 if none could be made.
-int on_variant([[maybe_unused]] int device, unsigned variant) {
-    VARIANT = variant;
-    bool shared = false;
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    opqc_sycl_mldsa* ctx = nullptr;
-    Launches::reset();
-    const int rc = opqc_sycl_mldsa_create(&ctx, 44, BATCH, device);
-    Launches::reset();
-    if (rc != 0 || !ctx) return -1;
-    take_variant(ctx);
-    shared = (ctx->experiment.kinds & gpu_ns::experiment::TOGETHER) != 0;   // chunks of BATCH are small enough
-    opqc_sycl_mldsa_destroy(ctx);
-#endif
+// The cases run on one launch shape at a time: on_shape makes `shape` the one that every Fixture gives its context,
+// and sets the launches per chunk to those of the shape. A context's own shares the launches of chunks of BATCH on
+// every device: it holds 1024 work-items per compute unit (mldsa_internal.hpp, shares).
+void on_shape(Shape shape) {
+    SHAPE = shape;
+    const bool shared = shape != UNSHARED_IN_STEP;
     KEYGEN_LAUNCHES = shared ? 4 : 5;
     VERIFY_LAUNCHES = shared ? 3 : 5;
-    SIGN_SETUP_LAUNCHES = shared ? 2 : 4;
-    return shared ? 1 : 0;
 }
 
 // The self-test of create runs every kernel that a call of the context can launch: the kernels of keypair_derand,
 // sign_derand and verify (the calls that the self-test makes; KeyGen's pair-wise consistency test among them, in a
-// build with it) on each of `variants` variants, in launches on both sides of every size at which the backend
-// changes kernels (1; 5, the hints in step; 50, c in step too; and the first size at which launches are not
-// shared, if a launch of at most 4096 operations reaches it), must all be among those that create launched. A
-// kernel is known by the type of its function, as the counted launches see it.
-void self_test_kernels(int device, unsigned variants) {
+// build with it), in launches on both sides of every size at which the backend changes kernels (1; 5, the hints in
+// step; 50, c in step too; and the first size at which launches are not shared, if a launch of at most 4096
+// operations reaches it), must all be among those that create launched. A kernel is known by the type of its
+// function, as the counted launches see it.
+void self_test_kernels(int device) {
     const int before = failures;
     if (!openpqc::mldsa::gpu::CREATE_SELF_TEST) {
         return report(device, "kernels", before, TEST_NO_SELF_TEST);
     }
-    std::size_t unshared = 0;   // the first size at which a launch is not shared (0: not on this device, or too large)
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    std::size_t unshared = 0;   // the first size at which a launch is not shared (0: one of more than 4096)
     {
         opqc_sycl_mldsa* probe = nullptr;
         Launches::reset();
         CHECK(opqc_sycl_mldsa_create(&probe, 44, 1, device) == 0);
-        if (probe && (probe->takes & gpu_ns::experiment::TOGETHER) != 0)
-            unshared = probe->experiment.device_items / (2 * gpu_ns::TEAM) + 1;
+        if (probe) unshared = probe->shape.device_items / (2 * gpu_ns::TEAM) + 1;
         opqc_sycl_mldsa_destroy(probe);
         if (unshared > 4096) unshared = 0;
     }
-#endif
     const std::size_t most = std::max<std::size_t>(unshared, 50);
     opqc_sycl_mldsa* ctx = nullptr;
     Launches::reset();
@@ -1283,9 +1267,7 @@ void self_test_kernels(int device, unsigned variants) {
         CHECK(opqc_sycl_mldsa_memcpy(ctx, rnd, h.data(), h.size()) == 0);
         CHECK(opqc_sycl_mldsa_memcpy(ctx, msg, h.data(), 16 * most) == 0);
         CHECK(opqc_sycl_mldsa_memcpy(ctx, offsets, offs.data(), 8 * offs.size()) == 0);
-        for (unsigned v = 0; v < variants; v++) {
-            VARIANT = v;
-            take_variant(ctx);
+        {
             for (const std::size_t n : {std::size_t{1}, std::size_t{5}, std::size_t{50}, unshared}) {
                 if (n == 0) continue;
                 Launches::reset();
@@ -1302,13 +1284,12 @@ void self_test_kernels(int device, unsigned variants) {
                 for (const std::string& k : Launches::kernels) {
                     const bool first = launched.insert(k).second;
                     if (first && tested.count(k) == 0 && untested++ < 8)
-                        std::fprintf(stderr, "variant %u, %zu operations: a kernel that create's self-test did not launch: %s\n",
-                                     v, n, k.c_str());
+                        std::fprintf(stderr, "%zu operations: a kernel that create's self-test did not launch: %s\n", n,
+                                     k.c_str());
                 }
             }
         }
     }
-    VARIANT = 0;
     Launches::reset();
     Launches::kernels.clear();
     for (void* p : {static_cast<void*>(seeds), static_cast<void*>(rnd), static_cast<void*>(pk), static_cast<void*>(sk),
@@ -1320,8 +1301,8 @@ void self_test_kernels(int device, unsigned variants) {
     report(device, "kernels", before,
            "create's self-test launched " + std::to_string(tested.size()) + " kernels; " + std::to_string(calls) +
                    " calls (KeyGen, signing, verification of 1, 5, 50" +
-                   (unshared ? " and " + std::to_string(unshared) : std::string()) + " operations on " +
-                   std::to_string(variants) + " variant(s)) launched " + std::to_string(launched.size()) +
+                   (unshared ? " and " + std::to_string(unshared) : std::string()) + " operations) launched " +
+                   std::to_string(launched.size()) +
                    ", of which the self-test had not run " + std::to_string(untested) +
                    (unshared ? "" : "; no launch of this device, or none of at most 4096 operations, is too large to "
                                     "be shared") +
@@ -1397,38 +1378,6 @@ int answers(int argc, char** argv) {
 #endif
 }
 
-// A context takes both variants on a GPU, whatever its vendor, and neither on any other device
-// (gpu_ns::experiment::taken_on): what set_experiment leaves of each variant on this device, and that the testing
-// interface for measuring and testing them elsewhere (opqc_sycl_mldsa_testing_set_any_device) makes a new context
-// take them all.
-void device_rule([[maybe_unused]] int device) {
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    namespace ex = gpu_ns::experiment;
-    constexpr unsigned ALL = ex::ALL;
-    static_assert(ex::taken_on(true) == ALL, "a GPU takes every variant: nothing here asks which GPU it is");
-    sycl::device dev;
-    CHECK(openpqc::gpu::select_device(device, dev));
-    const unsigned takes = ex::taken_on(dev.is_gpu());
-    opqc_sycl_mldsa* ctx = nullptr;
-    CHECK(opqc_sycl_mldsa_create(&ctx, 44, 1, device) == 0 && ctx);
-    if (ctx) {
-        CHECK(ctx->takes == takes);
-        for (unsigned v = 0; v <= ALL; v++)
-            CHECK(opqc_sycl_mldsa_set_experiment(ctx, v) == 0 && ctx->experiment.kinds == (v & takes));
-        opqc_sycl_mldsa_destroy(ctx);
-    }
-    opqc_sycl_mldsa_testing_set_any_device(1);
-    ctx = nullptr;
-    CHECK(opqc_sycl_mldsa_create(&ctx, 44, 1, device) == 0 && ctx);
-    if (ctx) {
-        CHECK(ctx->takes == ALL && opqc_sycl_mldsa_set_experiment(ctx, ALL) == 0 && ctx->experiment.kinds == ALL);
-        opqc_sycl_mldsa_destroy(ctx);
-    }
-    opqc_sycl_mldsa_testing_set_any_device(0);
-    std::printf("  device rule: a context of this device takes variant %u of %u\n", takes, ALL);
-#endif
-}
-
 } // namespace faults_test
 
 
@@ -1480,21 +1429,12 @@ int main(int argc, char** argv) {
         CHECK(n == 0);
         held += n;
     };
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    constexpr unsigned VARIANTS = 5;   // the library's kernels, the backend's three variants, and IN_STEP_ALL
-#else
-    constexpr unsigned VARIANTS = 1;
-#endif
     for (const int d : devices) {
-        for (unsigned v = 0; v < VARIANTS; v++) {
-            const int shared = on_variant(d, v);
-            CHECK(shared >= 0);
-            if (shared < 0) continue;
-            if (VARIANTS > 1)
-                std::printf(" device %d, variant %u%s: launches per chunk: KeyGen %ld, verification %ld, signing %ld "
-                            "before its rounds\n",
-                            d, v, v == IN_STEP_ALL ? " (3 with the in-step kernels at every size)" : "", KEYGEN_LAUNCHES,
-                            VERIFY_LAUNCHES, SIGN_SETUP_LAUNCHES);
+        for (unsigned shape = 0; shape < SHAPES; shape++) {
+            on_shape(static_cast<Shape>(shape));
+            std::printf(" device %d, launch shape %s: launches per chunk: KeyGen %ld, verification %ld, signing %ld "
+                        "before its rounds\n",
+                        d, SHAPE_NAMES[shape], KEYGEN_LAUNCHES, VERIFY_LAUNCHES, SIGN_SETUP_LAUNCHES);
             control(d, o);
             freed();
             never_run(d, o);
@@ -1517,12 +1457,10 @@ int main(int argc, char** argv) {
             limit(d, o);
             freed();
         }
-        CHECK(on_variant(d, 0) == 0);
+        on_shape(AS_CREATED);
         self_test(d);
         freed();
-        self_test_kernels(d, VARIANTS > 1 ? 4 : 1);   // 0 to 3, at the sizes the backend chooses
-        freed();
-        device_rule(d);
+        self_test_kernels(d);   // at the sizes at which the backend changes kernels
         freed();
     }
     std::printf("result: %s, ML-DSA-44 (%s, %s) on %zu device(s), %d failed check(s); USM allocations held after "

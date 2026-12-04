@@ -152,8 +152,7 @@ void for_each_team(sycl::queue& q, std::size_t n, F f) {
 
 // The work of a stage, apart from its launch: f(i) for every i < n (Items, a hashing stage) or f(team) for n
 // teams (Teams, an arithmetic stage). The stages that need nothing of each other hand theirs out as
-// <stage>_work, so that they can be launched each on its own (launch, as the library does) or several in one
-// launch (experiment::together, in a build with OPENPQC_PERF_EXPERIMENTS).
+// <stage>_work, so that they can be launched each on its own (launch) or several in one launch (together).
 template <class F>
 struct Items {
     std::size_t n;
@@ -176,6 +175,51 @@ void launch(sycl::queue& q, const Items<F>& work) {
 template <class F>
 void launch(sycl::queue& q, const Teams<F>& work) {
     for_each_team(q, work.n, work.f);
+}
+
+static_assert(TEAMS * TEAM == HASH_GROUP, "teams and single work-items share a launch in work-groups of one size");
+
+constexpr std::size_t whole_groups(std::size_t n) { return (n + HASH_GROUP - 1) / HASH_GROUP * HASH_GROUP; }
+
+// The work of work-item i of a launch that holds several kinds of Items, each from a work-group boundary on, since a
+// warp that held two kinds would run them one after the other
+template <class F, class... Rest>
+OPQC_KERNEL_INLINE inline void item_of(std::size_t i, const Items<F>& first, const Items<Rest>&... rest) {
+    const std::size_t mine = whole_groups(first.n);
+    if (i < mine) {
+        if (i < first.n) first.f(i);
+    } else if constexpr (sizeof...(Rest) > 0) {
+        item_of(i - mine, rest...);
+    }
+}
+
+// One launch for several kinds of work: the teams of an arithmetic stage, if there is one, in the first
+// work-groups, as for_each_team has them (only they reach barriers and use local memory), then the items
+template <class... F>
+void together(sycl::queue& q, const Items<F>&... items) {
+    openpqc::gpu::launch_kernel(
+            q, (whole_groups(items.n) + ...), HASH_GROUP,
+            [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE { item_of(it.get_global_id(0), items...); });
+}
+template <class T, class... F>
+void together(sycl::queue& q, const Teams<T>& teams, const Items<F>&... items) {
+    const std::size_t team_items = (teams.n + TEAMS - 1) / TEAMS * HASH_GROUP;
+    openpqc::gpu::launch_command_group(q, [&](sycl::handler& h) {
+        sycl::local_accessor<std::uint32_t, 1> local(sycl::range<1>(TEAMS * BATCH * MLDSA_N), h);
+        h.parallel_for(sycl::nd_range<1>(team_items + (whole_groups(items.n) + ...), HASH_GROUP),
+                       [=](sycl::nd_item<1> it) OPQC_KERNEL_INLINE {
+                           const std::size_t i = it.get_global_id(0);
+                           if (i < team_items) {
+                               const unsigned t = static_cast<unsigned>(it.get_local_id(0)) / TEAM;
+                               const std::size_t op = it.get_group(0) * TEAMS + t;
+                               teams.f(Team{it, op < teams.n ? op : teams.n - 1,
+                                            static_cast<unsigned>(it.get_local_id(0)) % TEAM, op < teams.n,
+                                            &local[t * BATCH * MLDSA_N]});
+                           } else {
+                               item_of(i - team_items, items...);
+                           }
+                       });
+    });
 }
 
 // OR and sum over the team, and the clearing of local memory before the kernel ends

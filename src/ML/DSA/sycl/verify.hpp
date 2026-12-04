@@ -49,9 +49,7 @@ auto verify_prepare_work(const Workspace& ws, const std::uint8_t* sig_base, Mess
             const std::uint8_t* y = sig + Layout<P>::sig_h;
             std::uint8_t* bits = reinterpret_cast<std::uint8_t*>(w.w + op * P::k * MLDSA_N);
             if constexpr ((InStep & STEP_HINTS) != 0) {
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
                 w.flags[2 * op] = hints_in_step<P::k, P::omega>(bits, y);
-#endif
             } else {
                 const unsigned bad_hint = mldsa_hint_bit_unpack(nullptr, y, P::k, P::omega);
                 w.flags[2 * op] = bad_hint;
@@ -71,11 +69,6 @@ auto verify_prepare_work(const Workspace& ws, const std::uint8_t* sig_base, Mess
             sample_in_ball<P, (InStep & STEP_BALL) != 0>(w.c + op * MLDSA_N, sig, ball_bytes);
         }
     }};
-}
-template <class P, bool Message>
-void verify_prepare(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig_base, Messages msgs,
-                    const std::uint8_t* mu_in, std::size_t key_step, std::size_t n) {
-    launch(q, verify_prepare_work<P, Message>(ws, sig_base, msgs, mu_in, key_step, n));
 }
 
 // Verify: Algorithm 8, lines 2-3 (z of sigDecode), 9 and 10, with w1Encode (line 12)

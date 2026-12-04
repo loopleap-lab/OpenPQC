@@ -30,30 +30,30 @@ by the access ("st.global"). Functions that a kernel calls count with it.
 The script cannot tell secret data from public data, so it does not decide alone. The policy file (default:
 kernel_branches.policy beside this script) names every kernel by the functions whose work it does, one line
 each:
-    library  KERNEL                     a kernel of the library: the reference
-    variant  KERNEL <= KERNEL + ...     a kernel of a launch variant: every finding must be one that the named
+    library  KERNEL                     a kernel of the library held to nothing: a reference for other lines
+    bounded  KERNEL <= KERNEL + ...     a kernel held to others: every finding must be one that the named
                                         library kernels have, and no more of it than they have together
-    variant  KERNEL <= nothing          a kernel of a variant that may have no finding at all
-    variant  KERNEL <= ... + [2 branch eq.b64(data, 0)]
+    bounded  KERNEL <= nothing          a kernel that may have no finding at all
+    bounded  KERNEL <= ... + [2 branch eq.b64(data, 0)]
                                         findings that the line itself allows, with the reason in a comment
-    variant  KERNEL <= ... + [any branch with lt.u32(data, 256)]
+    bounded  KERNEL <= ... + [any branch with lt.u32(data, 256)]
                                         any number of branches whose condition has that comparison
     public   KERNEL                     a kernel that handles no secret: its findings are not held against it
     optional library KERNEL ...         a line for a kernel that only some builds have (FIPS 140-3 mode)
 A KERNEL is the functions whose lambdas it runs, f<P> & g<P, true> (a capital letter stands for any template
 argument, the same one along the line; f alone for any arguments; A | B for a kernel that DPC++ and
 AdaptiveCpp name differently). Functions are named without their namespaces, except those of a backend's
-namespace `experiment`, the launch variants: experiment::f<P>. After a line "scheme ML_KEM", P stands for that
+namespace `experiment`, should one have it again: experiment::f<P>. After a line "scheme ML_KEM", P stands for that
 scheme's parameter sets only. A comment starts with "# ".
-The check fails for a variant kernel with a finding that its library kernels lack, a kernel that no line names,
+The check fails for a bounded kernel with a finding that its library kernels lack, a kernel that no line names,
 two kernels with one name, a line that names no kernel, and a line that names kernels of one parameter set of a
 scheme but not of another that the input has (--partial: the last two are not failures, for input that holds
 only some kernels).
 
 Limits. This reads the PTX that the compiler produces; ptxas turns it into machine code, which is not read.
 The analysis does not follow the order of the instructions: a register is data if any instruction that
-writes it makes it so. A variant kernel is compared with the library's, so a library kernel that leaks is
-not found here. Device code for other GPUs (SPIR-V) and for CPU devices is not covered.
+writes it makes it so. A bounded kernel is compared with the kernels its line names, so a library kernel that
+leaks is not found here. Device code for other GPUs (SPIR-V) and for CPU devices is not covered.
 
 --report prints every kernel's findings. Exit status 0 if the check passes, 1 if it fails, 2 for input it
 cannot use.
@@ -735,7 +735,7 @@ QUALIFIERS = re.compile(r"(?:[A-Za-z_]\w*::)+$")
 
 def compact(name, qualified=False):
     """A demangled kernel name with every lambda written as the function it is in: f<args>, f<args>#2. Without
-    namespaces, except that a function of a backend's namespace `experiment` (the launch variants) keeps that
+    namespaces, except that a function of a backend's namespace `experiment` (should one have it again) keeps that
     name: experiment::f<args>. qualified: with all namespaces."""
     name = name.replace("(anonymous namespace)::", "")
     if not qualified:      # namespaces away; not the $_0 of a lambda, which is no namespace
@@ -899,9 +899,9 @@ class Pattern:
 class Rule:
     def __init__(self, number, kind, pattern, others=(), extra=None, any_with=(), optional=False):
         self.number, self.kind, self.pattern, self.optional = number, kind, pattern, optional
-        self.others = list(others)            # variant: the library kernels it is compared with
-        self.extra = extra or collections.Counter()   # variant: the findings the line itself allows
-        self.any_with = list(any_with)        # variant: (kind, comparison): any number of findings with it
+        self.others = list(others)            # bounded: the library kernels it is compared with
+        self.extra = extra or collections.Counter()   # bounded: the findings the line itself allows
+        self.any_with = list(any_with)        # bounded: (kind, comparison): any number of findings with it
         self.kernels = []                     # the (key, bindings) it named
 
     def allows(self, what):
@@ -930,9 +930,9 @@ def read_policy(path):
                     scheme = None if rest in ("", "none") else rest
                 elif kind in ("library", "public"):
                     rules.append(Rule(number, kind, Pattern(rest, scheme), optional=optional))
-                elif kind == "variant":
+                elif kind == "bounded":
                     if "<=" not in rest:
-                        raise ValueError("a variant line is: variant KERNEL <= KERNEL + ... (or: <= nothing)")
+                        raise ValueError("a bounded line is: bounded KERNEL <= KERNEL + ... (or: <= nothing)")
                     left, right = rest.split("<=", 1)
                     pattern = Pattern(left, scheme)
                     extra = collections.Counter()
@@ -946,7 +946,7 @@ def read_policy(path):
                         raise ValueError("%s on the right is not on the left" % ", ".join(sorted(free)))
                     rules.append(Rule(number, kind, pattern, others, extra, any_with, optional))
                 else:
-                    raise ValueError("a line starts with scheme, library, variant or public")
+                    raise ValueError("a line starts with scheme, library, bounded or public")
             except ValueError as e:
                 raise SystemExit("%s:%d: %s" % (path, number, e))
     return rules
@@ -1009,7 +1009,7 @@ def check(kernels, rules, partial, out):
             if kernel.unknown:
                 fail("%s: what this script cannot read: %s (%s)" %
                      (show(key), ", ".join(sorted(kernel.unknown)), kernel.where()))
-        if rule.kind != "variant":
+        if rule.kind != "bounded":
             continue
         allowed, missing = collections.Counter(rule.extra), False
         for other in rule.others:

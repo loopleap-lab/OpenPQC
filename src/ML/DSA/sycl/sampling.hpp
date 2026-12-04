@@ -18,9 +18,7 @@
 #include "ML/DSA/math/mldsa_encode.h"
 #include "ML/DSA/math/mldsa_sample.h"
 #include "ML/DSA/sycl/crypto_functions.hpp"
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
 #include "ML/DSA/sycl/in_step.hpp"
-#endif
 
 namespace openpqc::mldsa::gpu {
 namespace {
@@ -151,7 +149,7 @@ void expand_mask(sycl::queue& q, const Workspace& ws, const std::uint32_t* list,
 }
 
 // InStep of verify_prepare_work, a sum: the hints with hints_in_step, c with sample_in_ball_in_step
-// (ML/DSA/sycl/in_step.hpp, in a build with OPENPQC_PERF_EXPERIMENTS; 0 in every other)
+// (ML/DSA/sycl/in_step.hpp); 0: the scheme's functions
 constexpr unsigned STEP_HINTS = 1, STEP_BALL = 2;
 
 // c <- SampleInBall(c~): the scheme's function, or for InStep sample_in_ball_in_step on at most `bytes` bytes of
@@ -159,13 +157,8 @@ constexpr unsigned STEP_HINTS = 1, STEP_BALL = 2;
 template <class P, bool InStep>
 OPQC_KERNEL_INLINE inline void sample_in_ball(std::uint32_t* c, const std::uint8_t* c_tilde,
                                               [[maybe_unused]] unsigned bytes) {
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    if constexpr (InStep) {
-        sample_in_ball_in_step<P::tau, Sizes<P>::ctilde>(c, c_tilde, bytes);
-        return;
-    }
-#endif
-    mldsa_sample_in_ball(c, c_tilde, Sizes<P>::ctilde, P::tau);
+    if constexpr (InStep) sample_in_ball_in_step<P::tau, Sizes<P>::ctilde>(c, c_tilde, bytes);
+    else mldsa_sample_in_ball(c, c_tilde, Sizes<P>::ctilde, P::tau);
 }
 
 } // namespace

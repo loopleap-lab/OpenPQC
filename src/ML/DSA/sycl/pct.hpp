@@ -55,10 +55,12 @@ void discard_failed_pairs(sycl::queue& q, const Workspace& ws, std::uint8_t* pk_
 // run for every pair, or its counts could not be read back), no pair of the chunk counts as
 // tested: all n pairs are overwritten with zeros and counted as failures. Returns the largest
 // number of slots signing used, for the zeroization after the chunk. Waits (signing, the copy of
-// the counts, and the zeroization of a whole chunk); a context that fails stops it.
+// the counts, and the zeroization of a whole chunk); a context that fails stops it. The verification takes the
+// launches of a call of n signatures on the context (shape).
 template <class P>
 std::size_t keygen_pct(openpqc::gpu::ContextQueue& q, const Workspace& ws, const Schedule& schedule,
-                       std::size_t max_slots, std::uint8_t* pk, std::uint8_t* sk, std::size_t n, std::size_t& failures) {
+                       std::size_t max_slots, std::uint8_t* pk, std::uint8_t* sk, std::size_t n, std::size_t& failures,
+                       LaunchShape shape) {
     using S = Sizes<P>;
     // the empty messages: n + 1 offsets of 0 (pct_zero has 32 bytes per operation, at least 8 (n + 1))
     const Messages empty{ws.pct_zero, reinterpret_cast<const std::uint64_t*>(ws.pct_zero), 0};
@@ -67,7 +69,7 @@ std::size_t keygen_pct(openpqc::gpu::ContextQueue& q, const Workspace& ws, const
                                             ws.pct_zero, ws.pct_status, n);
     if (q.failed()) return slots;
     q.fill(ws.pct_status, std::int32_t{OPENPQC_ERR_INVALID_SIGNATURE}, n);
-    verify<P, true>(q, ws, ws.pct_sig, empty, nullptr, pk, 1, ws.pct_status, n);
+    verify<P, true>(q, ws, ws.pct_sig, empty, nullptr, pk, 1, ws.pct_status, n, shape);
     q.memset(ws.count, 0, 2 * sizeof(std::uint32_t));
     discard_failed_pairs<P>(q, ws, pk, sk, n);
     std::uint32_t counts[2] = {0, 0};   // failures, passes

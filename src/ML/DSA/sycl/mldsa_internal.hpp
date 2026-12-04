@@ -5,8 +5,9 @@
 //
 // keygen, sign and verify: each algorithm as the sequence of its stages (keygen.hpp, sign.hpp, verify.hpp),
 // and for Sign the loop over rounds of attempts, several attempts of a signature at once. Read these first,
-// next to the CPU library's scheme/mldsa_internal.hpp. In a build with OPENPQC_PERF_EXPERIMENTS they also
-// launch the variants of experiments.hpp.
+// next to the CPU library's scheme/mldsa_internal.hpp. KeyGen and Verify put stages that need nothing of each
+// other into one launch while a call is small (shares), and Verify takes the hints and c in step from a launch
+// size on (steps).
 //
 // Secrets: as in the stages; the counters of a round that the host reads back are public.
 // Design:  ../README.md, "GPU backend".
@@ -14,42 +15,58 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "Core/sycl/opqc_sycl_context.hpp"
 #include "ML/DSA/sycl/verify.hpp"
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-#include "ML/DSA/sycl/experiments.hpp"
-#endif
 
 namespace openpqc::mldsa::gpu {
 namespace {
 
-// The variant of a call to one of the three, of a build with OPENPQC_PERF_EXPERIMENTS (experiments.hpp):
-// `kinds`, a sum of TOGETHER and IN_STEP, 0 for the library's kernels and in every other build; the bytes of
-// H's output that sample_in_ball_in_step may take (fewer than 128 in tests only); the work-items that the
-// device holds at once (experiment::shares); and the sizes of a launch from which the hints and c are taken in
-// step (experiment::steps). Create's self-test sets the last three to what makes its small calls launch each kind
-// of kernel (self_test); nothing else changes them.
-struct Variant {
-    unsigned kinds = 0;
-    unsigned ball_bytes = 128;
+// Stages that need nothing of each other share a launch (together) while a call is small. The stages of a call of
+// few operations are over when their longest work-item is, and a shared launch waits for the longest of its
+// stages only; a call that fills the device runs as many work-items as fit at a time whatever the launches are,
+// and a kernel that holds two kinds of work needs the registers of both. device_items: the work-items the device
+// holds at once, taken as 1024 for each compute unit; an arithmetic stage has TEAM for each operation. The bound
+// is where the gain ended on an RTX 2080 SUPER (46 compute units) for the three parameter sets: KeyGen's shared
+// launch gained up to 512 operations and lost up to 12 % from 1024 on; Verify's first gained 1 to 9 % more up to
+// 4096 signatures in one context, and lost up to 20 % there when two contexts took turns. On an H100 they gained
+// 5 to 21 % (KeyGen) and, with the hints and c in step, 1.4 to 2.3 times (Verify) up to 1,024 operations.
+//   KeyGen   H(xi) | ExpandA with ExpandS | arithmetic | tr                              4 launches for 5
+//   Verify   tr with ExpandA and with the hints and c | arithmetic with mu | c~'        3 for 5 (with the
+//            hints in step, or for fewer than HINTS_IN_STEP_FROM signatures)
+// Sign keeps a launch per stage: sharing them gained it 0 to 4 %.
+constexpr bool shares(std::size_t n, std::size_t device_items) { return 2 * TEAM * n <= device_items; }
+
+// Verify's launches of so many work-items take the hints and c in step (STEP_HINTS, STEP_BALL; in_step.hpp). The
+// two functions make more passes than the scheme's, whose loops cost little while few work-items share a warp:
+// each from the size at which the two took the same time on an RTX 2080 SUPER, for the three parameter sets (the
+// hints 3 to 4; c 32 to 64). Sign samples c with the scheme's function: in step it gained 1 to 4 %.
+constexpr std::size_t HINTS_IN_STEP_FROM = 4, BALL_IN_STEP_FROM = 48;
+constexpr unsigned steps(std::size_t work_items, std::size_t hints_from = HINTS_IN_STEP_FROM,
+                         std::size_t ball_from = BALL_IN_STEP_FROM) {
+    return (work_items >= hints_from ? STEP_HINTS : 0) | (work_items >= ball_from ? STEP_BALL : 0);
+}
+
+// What decides the launches of a call to keygen or verify besides its size: the work-items that the device holds
+// at once (shares; 0, the default, shares none), the sizes from which the hints and c are taken in step (steps),
+// and the bytes of H's output that sample_in_ball_in_step may take (fewer than 128 in tests only). Create's
+// self-test sets the first three to what makes its small calls launch each kind of kernel (self_test); nothing
+// else changes them.
+struct LaunchShape {
     std::size_t device_items = 0;
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    std::size_t hints_from = experiment::HINTS_IN_STEP_FROM, ball_from = experiment::BALL_IN_STEP_FROM;
-#endif
+    std::size_t hints_from = HINTS_IN_STEP_FROM, ball_from = BALL_IN_STEP_FROM;
+    unsigned ball_bytes = 128;
 };
 
 template <class P>
 void keygen(sycl::queue& q, const Workspace& ws, std::uint8_t* pk, std::uint8_t* sk, const std::uint8_t* xi,
-            std::size_t n, [[maybe_unused]] Variant variant = {}) {
+            std::size_t n, LaunchShape shape = {}) {
     keygen_seed<P>(q, ws, xi, n);                      // (rho, rho', K)
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    if ((variant.kinds & experiment::TOGETHER) != 0 && experiment::shares(n, variant.device_items)) {
+    if (shares(n, shape.device_items)) {
         // A^ needs rho, s1 and s2 need rho'
-        experiment::together(q, expand_a_work<P>(ws.seeds, 128, ws.matrix, n), expand_s_work<P>(ws, n));
-    } else
-#endif
-    {
+        together(q, expand_a_work<P>(ws.seeds, 128, ws.matrix, n), expand_s_work<P>(ws, n));
+    } else {
         expand_a<P>(q, ws.seeds, 128, ws.matrix, n);   // A^
         expand_s<P>(q, ws, n);                         // s1, s2
     }
@@ -126,27 +143,17 @@ template <class P, bool Message, class Queue, class Probe = NoProbe>
 std::size_t sign(Queue& q, const Workspace& ws, const Schedule& schedule, std::size_t max_slots, SignStats& stats,
                  std::uint8_t* sig, const std::uint8_t* sk, std::size_t key_step, Messages msgs,
                  const std::uint8_t* mu, const std::uint8_t* rnd, std::int32_t* status, std::size_t n,
-                 Probe probe = {}, [[maybe_unused]] Variant variant = {}) {
+                 Probe probe = {}) {
     using S = Sizes<P>;
     const std::size_t keys = key_step ? n : 1;
     std::uint32_t* list = ws.lists;
     std::uint32_t* next = ws.lists + max_slots;
     sycl::queue& base = q;   // the launch helpers of workspace.hpp (ADL would also find Core's for a ContextQueue)
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    if ((variant.kinds & experiment::TOGETHER) != 0 && experiment::shares(n, variant.device_items)) {
-        // mu and rho'' need the key and the message, A^ and the NTTs the key
-        experiment::together(base, sign_setup_work<P>(ws, sk, keys),
-                             sign_prepare_work<P, Message>(ws, sk, key_step, msgs, mu, rnd, n),
-                             expand_a_work<P>(sk, S::sk, ws.matrix, keys));
-    } else
-#endif
-    {
-        sign_prepare<P, Message>(q, ws, sk, key_step, msgs, mu, rnd, n);   // mu, rho''
-        probe(Message ? "mu + rho''" : "rho''");
-        expand_a<P>(q, sk, S::sk, ws.matrix, keys);              // A^
-        probe("ExpandA");
-        sign_setup<P>(q, ws, sk, keys);                          // s1^, s2^, t0^
-    }
+    sign_prepare<P, Message>(q, ws, sk, key_step, msgs, mu, rnd, n);   // mu, rho''
+    probe(Message ? "mu + rho''" : "rho''");
+    expand_a<P>(q, sk, S::sk, ws.matrix, keys);              // A^
+    probe("ExpandA");
+    sign_setup<P>(q, ws, sk, keys);                          // s1^, s2^, t0^
     for_each_item(base, n, [=](std::size_t i) { list[i] = static_cast<std::uint32_t>(i); });
     q.memset(ws.count, 0, sizeof(Counters));
     probe("NTT of s1 s2 t0");
@@ -161,12 +168,7 @@ std::size_t sign(Queue& q, const Workspace& ws, const Schedule& schedule, std::s
         probe("ExpandMask");
         sign_commit<P>(q, ws, list, spec, key_step, slots);
         probe("w = A y");
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-        if ((experiment::steps(variant.kinds, slots, variant.hints_from, variant.ball_from) & STEP_BALL) != 0)
-            sign_challenge<P, true>(q, ws, list, spec, slots, variant.ball_bytes);
-        else
-#endif
-            sign_challenge<P>(q, ws, list, spec, slots);
+        sign_challenge<P>(q, ws, list, spec, slots);
         probe("c~ + SampleInBall");
         sign_respond<P>(q, ws, list, spec, key_step, slots);
         probe("z r0 ct0 h");
@@ -187,39 +189,51 @@ std::size_t sign(Queue& q, const Workspace& ws, const Schedule& schedule, std::s
     return slots_max;
 }
 
+// Verify's launches before the last (verify_final), with the kernels of InStep (STEP_HINTS, STEP_BALL): `shared`,
+// in two launches
+template <class P, bool Message, unsigned InStep>
+void verify_launches(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Messages msgs,
+                     const std::uint8_t* mu, const std::uint8_t* pk, std::size_t key_step, std::size_t n, bool shared,
+                     unsigned ball_bytes) {
+    using S = Sizes<P>;
+    const std::size_t keys = key_step ? n : 1;
+    const auto matrix = expand_a_work<P>(pk, S::pk, ws.matrix, keys);
+    if (shared) {
+        // tr and A^ need the key, the hints and c the signature; mu needs tr, and the arithmetic no mu
+        const auto hints =
+                verify_prepare_work<P, Message, false, true, InStep>(ws, sig, msgs, mu, key_step, n, ball_bytes);
+        const auto representative = verify_prepare_work<P, Message, true, false>(ws, sig, msgs, mu, key_step, n);
+        if constexpr (Message) together(q, hash_pk_work<P>(pk, ws.tr, 64, keys), matrix, hints);
+        else together(q, matrix, hints);
+        together(q, verify_arith_work<P>(ws, sig, pk, key_step, n), representative);   // w1', mu
+    } else {
+        if constexpr (Message) hash_pk<P>(q, pk, ws.tr, 64, keys);     // tr
+        launch(q, verify_prepare_work<P, Message, true, true, InStep>(ws, sig, msgs, mu, key_step, n,
+                                                                      ball_bytes));   // mu, h, c
+        launch(q, matrix);                                              // A^
+        verify_arith<P>(q, ws, sig, pk, key_step, n);                   // w1'
+    }
+}
+
 // Verifies n signatures; pk holds n public keys (key_step 1) or one key for all (key_step 0):
 // then tr and A^ are computed once
 template <class P, bool Message>
 void verify(sycl::queue& q, const Workspace& ws, const std::uint8_t* sig, Messages msgs, const std::uint8_t* mu,
-            const std::uint8_t* pk, std::size_t key_step, std::int32_t* status, std::size_t n,
-            [[maybe_unused]] Variant variant = {}) {
-    using S = Sizes<P>;
-    const std::size_t keys = key_step ? n : 1;
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    const unsigned in_step = experiment::steps(variant.kinds, n, variant.hints_from, variant.ball_from);
+            const std::uint8_t* pk, std::size_t key_step, std::int32_t* status, std::size_t n, LaunchShape shape = {}) {
+    const unsigned in_step = steps(n, shape.hints_from, shape.ball_from);
     // The hints share the first launch only if they are unpacked in step, or in a launch too small for that:
     // in work-items of their own the scheme's loops took a warp longer than tr, and Verify of 32 to 2048
-    // signatures then ran at 0.83 to 0.99 of the library's rate
-    const bool shared = (variant.kinds & experiment::TOGETHER) != 0 && experiment::shares(n, variant.device_items) &&
-                        ((in_step & STEP_HINTS) != 0 || n < variant.hints_from);
-    if (shared || in_step != 0) {
-        const auto with = [&]<unsigned InStep>(std::integral_constant<unsigned, InStep>) {
-            experiment::verify<P, Message, InStep>(q, ws, sig, msgs, mu, pk, key_step, status, n, shared,
-                                                   variant.ball_bytes);
-        };
-        switch (in_step) {
-        case 0: with(std::integral_constant<unsigned, 0>{}); break;
-        case STEP_HINTS: with(std::integral_constant<unsigned, STEP_HINTS>{}); break;
-        default: with(std::integral_constant<unsigned, STEP_HINTS | STEP_BALL>{}); break;
-        }
-        return;
+    // signatures then ran at 0.83 to 0.99 of the rate of separate launches
+    const bool shared = shares(n, shape.device_items) && ((in_step & STEP_HINTS) != 0 || n < shape.hints_from);
+    const auto with = [&]<unsigned InStep>(std::integral_constant<unsigned, InStep>) {
+        verify_launches<P, Message, InStep>(q, ws, sig, msgs, mu, pk, key_step, n, shared, shape.ball_bytes);
+    };
+    switch (in_step) {
+    case 0: with(std::integral_constant<unsigned, 0>{}); break;
+    case STEP_HINTS: with(std::integral_constant<unsigned, STEP_HINTS>{}); break;
+    default: with(std::integral_constant<unsigned, STEP_HINTS | STEP_BALL>{}); break;
     }
-#endif
-    if constexpr (Message) hash_pk<P>(q, pk, ws.tr, 64, keys);       // tr
-    verify_prepare<P, Message>(q, ws, sig, msgs, mu, key_step, n);   // mu, h, c
-    expand_a<P>(q, pk, S::pk, ws.matrix, keys);                      // A^
-    verify_arith<P>(q, ws, sig, pk, key_step, n);                    // w1'
-    verify_final<P>(q, ws, sig, status, n);                          // c~' and the result
+    verify_final<P>(q, ws, sig, status, n);                             // c~' and the result
 }
 
 } // namespace

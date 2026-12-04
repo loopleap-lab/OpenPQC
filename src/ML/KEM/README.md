@@ -25,7 +25,6 @@ on its own, and the comments cite FIPS 203 section, algorithm and line numbers.
 | [`sycl/mlkem_internal.hpp`](sycl/mlkem_internal.hpp) | GPU backend, SYCL 2020 | Algorithms 16 to 18 as sequences of stages: where to start reading the device code |
 | [`sycl/kpke.hpp`](sycl/kpke.hpp), [`sycl/polynomials.hpp`](sycl/polynomials.hpp) | GPU backend, SYCL 2020 | The stages of K-PKE (Algorithms 13 to 15), and the arithmetic of Algorithms 8 to 11 shared out over a team of work-items |
 | [`sycl/workspace.hpp`](sycl/workspace.hpp), [`sycl/pct.hpp`](sycl/pct.hpp) | GPU backend, SYCL 2020 | The device workspace, its secret sections and the shape of the launches; KeyGen's pair-wise consistency test |
-| [`sycl/experiments.hpp`](sycl/experiments.hpp) | GPU backend, SYCL 2020 | The launch variants of builds with `OPENPQC_PERF_EXPERIMENTS` |
 | [`sycl/self_test.hpp`](sycl/self_test.hpp) | GPU backend, SYCL 2020 | The inputs and known answers of the self-test that creating a context runs in FIPS 140-3 mode (or with `OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST`) |
 | [`CMakeLists.txt`](CMakeLists.txt) | build | The targets: the objects of `openpqc`, the testing interfaces, the libraries of the tests and the GPU backend ([Build](#build)) |
 | [`params.hpp`](params.hpp) | learning port, C++20 | `KYBER_N` and `KYBER_Q` |
@@ -398,7 +397,14 @@ header. Every function that returns a status is declared `OPENPQC_MUST_CHECK` (t
 
 The kernels are a staged pipeline. Hashing stages run one work-item per sponge across the batch. Arithmetic stages
 run a team of 32 work-items per operation, which share the polynomials in local memory and call the math core
-functions on their coefficients. Between the stages the values wait in a workspace in device memory that the context
+functions on their coefficients. Stages that need nothing of each other share a launch, each kind of work in
+work-groups of its own (`sycl/mlkem_internal.hpp`): KeyGen samples the matrix beside the PRF; Encaps computes H(ek)
+and G in one work-item, beside the matrix; Decaps decrypts beside the check of dk, J and the matrix; and the 2k + 1
+PRF outputs of Encrypt take one launch. KeyGen has 4 launches, Encaps 3 and Decaps 4, where a launch per stage had
+5, 6 and 6. Measured as variants of an experiment build before the library took them: on an H100, Decaps 1.6 to 2.2
+and Encaps 1.3 to 1.7 times as fast up to 1,024 operations, and no size slower; on AdaptiveCpp's OpenMP host
+device, which has no warps, calls of 512 operations and more slower, Decaps of 4,096 2.1 to 2.5 times
+([bench](../../../bench/README.md#the-launch-variants-on-a-device)). Every device takes them. Between the stages the values wait in a workspace in device memory that the context
 holds (`Core/sycl/opqc_sycl_context.hpp`, as for ML-DSA and SLH-DSA). `openpqc/sycl.h` and the backend's header state
 the whole contract; in short:
 
@@ -682,14 +688,13 @@ call, and requires -6 with every key zero; it also compiles create's self-test i
 (`OPENPQC_MLKEM_SYCL_CREATE_SELF_TEST`) and makes it fail. `mlkem_sycl_faults` compiles the backend as the build
 compiles it: in a FIPS build with `OPENPQC_FIPS140_3` alone, failing unless that turns both tests on, whose failures
 it then forces too, and in an ordinary build without either, reporting by name each case that needs them as not
-applicable. In a build with the launch variants (`OPENPQC_PERF_EXPERIMENTS`) both compile the backend with them and
-run every case but create's on each of the four (the library's launches and the three variants), with the launches
-per chunk of each, which the success case checks against the calls' own; and `mlkem_sycl_faults_pct` checks that
-create's self-test launched every kernel that KeyGen, Encaps and Decaps then launch on any variant. Checked by
-mutation in a scratch copy of the backend (RTX 2080 SUPER, DPC++): a self-test that leaves out its run on the
-variants fails that check (it has launched 11 of the 16 kernels), and the variants' pair-wise consistency test
-without the three values it sets to "failure" first fails case (h) on the three variants; without the statuses'
-alone it does not, since the two values of K and K′ still differ.
+applicable. The launches that hold several stages' work are counted as the others, and the success case checks the
+launches per chunk against the calls' own; `mlkem_sycl_faults_pct` checks that create's self-test launched every
+kernel that KeyGen, Encaps and Decaps then launch. Checked by mutation while the shared launches were variants of an
+experiment build, in a scratch copy of the backend (RTX 2080 SUPER, DPC++): a self-test that left out its run on
+the variants failed that check (it had launched 11 of the 16 kernels), and the variants' pair-wise consistency test
+without the three values it sets to "failure" first failed case (h); without the statuses' alone it did not, since
+the two values of K and K′ still differ.
 
 `gpu_layout` checks that the workspaces that the GPU library reports equal those of the backends as the white-box
 tests compile them as built, so that the library has KeyGen's pair-wise consistency test in FIPS 140-3 mode and not in

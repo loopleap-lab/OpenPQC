@@ -42,7 +42,6 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -73,9 +72,6 @@
 #include "SLH/DSA/sycl/fors.hpp"
 #include "SLH/DSA/sycl/slhdsa_internal.hpp"
 #include "SLH/DSA/sycl/pct.hpp"
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-#include "SLH/DSA/sycl/experiments.hpp"
-#endif
 #if OPQC_SLHDSA_SYCL_SELF_TEST
 #include "SLH/DSA/sycl/self_test.hpp"
 #endif
@@ -101,13 +97,10 @@ struct opqc_sycl_slhdsa : openpqc::gpu::Context<gpu::SECTIONS> {
     int param_set;
     Workspace ws{};
     std::size_t local_mem_bytes = 0;   // info::device::local_mem_size
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-    unsigned experiment = 0;        // Verify's variant (opqc_sycl_slhdsa_set_experiment); 0: the library's launches
-    unsigned verify_team = 0;       // VERIFY_TEAM: the work-items per signature; 0: from the launch's size
-    unsigned verify_group = 0;      // the largest work-group of verify_ht_team: the device's, at most VERIFY_GROUP
+    unsigned verify_team = 0;       // the work-items per signature of verify_ht; 0: from the launch's size (team_for)
+    unsigned verify_group = 0;      // the largest work-group of verify_ht: the device's, at most VERIFY_GROUP
     unsigned device_group = 0;      // (what the device allows, at most VERIFY_GROUP)
-    std::size_t verify_items = 0;   // the work-items that fill the device (experiment::team_for)
-#endif
+    std::size_t verify_items = 0;   // the work-items that fill the device (team_for)
 
     opqc_sycl_slhdsa(const sycl::device& dev, int set, std::size_t batch, const sycl::context* app)
         : openpqc::gpu::Context<gpu::SECTIONS>(dev, batch, app), param_set(set) {}
@@ -118,22 +111,26 @@ namespace {
 using openpqc::gpu::guarded;
 using openpqc::gpu::Lock;
 
-// Verify's variants on a new context (experiments.hpp, in a build with OPENPQC_PERF_EXPERIMENTS): the variant
-// that its calls start with, and what the teams of VERIFY_TEAM may take of the device, which is taken as full
-// with 1024 work-items per compute unit (an NVIDIA GPU's streaming multiprocessors: 32 warps on each). Where a
-// verification call then takes the variant is verify_on_variant, below. Nothing in an ordinary build.
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-void adopt_variants(opqc_sycl_slhdsa* ctx, const sycl::device& dev) {
-    ctx->experiment = gpu::experiment::initial_experiment.load();
+// What the teams of verify_ht may take of a new context's device, which is taken as full with 1024 work-items
+// per compute unit (an NVIDIA GPU's streaming multiprocessors: 32 warps on each), and the largest work-group
+// they may use
+void size_teams(opqc_sycl_slhdsa* ctx, const sycl::device& dev) {
     ctx->verify_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
     const std::size_t group = std::min<std::size_t>(dev.get_info<sycl::info::device::max_work_group_size>(),
                                                     dev.get_info<sycl::info::device::max_work_item_sizes<1>>()[0]);
-    ctx->device_group = static_cast<unsigned>(std::clamp<std::size_t>(group, 1, gpu::experiment::VERIFY_GROUP));
+    ctx->device_group = static_cast<unsigned>(std::clamp<std::size_t>(group, 1, gpu::VERIFY_GROUP));
     ctx->verify_group = ctx->device_group;
 }
-#else
-inline void adopt_variants(opqc_sycl_slhdsa*, const sycl::device&) {}
-#endif
+
+// The work-items per signature of a launch of `count` signatures (verify_ht): verify_team if a test has set it,
+// else from the size of the launch (team_for); at most len, a chain each, and at most the largest work-group
+// (verify_group)
+template <class P>
+unsigned team_of(const opqc_sycl_slhdsa* ctx, std::size_t count) {
+    const unsigned team = ctx->verify_team != 0 ? ctx->verify_team
+                                                : gpu::team_for(count, ctx->verify_items, Sizes<P>::len);
+    return std::min({team, Sizes<P>::len, ctx->verify_group});
+}
 
 // f(P{}) for the parameter set with the C API id `id` if this build contains it; false otherwise
 template <class F>
@@ -280,7 +277,8 @@ int keygen_checked(opqc_sycl_slhdsa* ctx, std::uint8_t* pk, std::uint8_t* sk, co
                 const std::uint8_t* pk_chunk = pk + off * s.pk;
                 const std::uint8_t* sk_chunk = sk + off * s.sk;
                 if constexpr (gpu::KEYGEN_PCT)   // no device code of the test in a build without it
-                    gpu::keygen_pct<decltype(p)>(ctx->queue, ctx->ws, ctx->max_batch, pk_chunk, sk_chunk, m);
+                    gpu::keygen_pct<decltype(p)>(ctx->queue, ctx->ws, ctx->max_batch, pk_chunk, sk_chunk, m,
+                                                 team_of<decltype(p)>(ctx, m), ctx->verify_group);
                 std::uint32_t passed = 0;
                 if (openpqc::gpu::copy(ctx, &passed, passes, sizeof passed, true) != 0) passed = 0;
                 if (passed != m) all_passed = false;
@@ -355,7 +353,7 @@ int create_context(opqc_sycl_slhdsa** out, int param_set, std::size_t max_batch,
                             at(gpu::DIGITS),  at(gpu::ENDS),  at(gpu::SCRATCH), at(gpu::NODES),
                             reinterpret_cast<std::uint64_t*>(at(gpu::OFFSETS)), at(gpu::PCT_SIG),
                             reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)), head};
-        adopt_variants(ctx.get(), dev);   // before the self-test, which then verifies on the variant too
+        size_teams(ctx.get(), dev);
 #if OPQC_SLHDSA_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
         if (rc != 0) return rc;
@@ -502,40 +500,34 @@ int sign_any(opqc_sycl_slhdsa* ctx, std::uint8_t* sig, const CallMessages& m, co
     return rc != 0 ? rc : sign_checked(ctx, sig, m, info, addrnd, sk, one_key, n);
 }
 
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-// Verify's variants (gpu::experiment), the host side.
-
-// Where the launches of a verification call keep their sections, and how many signatures one holds. Without
-// VERIFY_LAUNCH: the context's sections and max_batch. With it (own): Verify's sections alone -- SEEDS, DIGEST,
-// ROOTS, DIGITS, ENDS and the offsets of the pre-hashes, each WORKSPACE_ALIGN-aligned -- laid over the workspace
-// from its start, for as many signatures as fit before the context string: every section is zero between calls
-// (the calls take turns and zeroize what they used), and Verify zeroizes what it used here in the same way
-// (wipe_verify). `digits`: the bytes of DIGITS per signature, one layer's and its order with VERIFY_TEAM.
+// Where the launches of a verification call keep their sections, and how many signatures one holds: Verify's
+// sections alone -- SEEDS, DIGEST, ROOTS, DIGITS (Space::verify_digits), ENDS and the offsets of the pre-hashes,
+// each WORKSPACE_ALIGN-aligned -- laid over the workspace from its start, for as many signatures as fit before the
+// context string (own), not max_batch: most of the workspace is Sign's. Every section is zero between calls (the
+// calls take turns and zeroize what they used), and Verify zeroizes what it used there in the same way
+// (wipe_verify). Where that holds no more than max_batch: the context's sections and max_batch.
 struct VerifyRoom {
     Workspace ws{};
-    std::size_t batch = 0, digits = 0;
+    std::size_t batch = 0;
     bool own = false;
     std::array<std::uint8_t*, 6> at{};    // own: the sections' starts,
     std::array<std::size_t, 6> bytes{};   // and their bytes per signature (the last: the offsets, and one more)
 };
 template <class P>
 VerifyRoom verify_room(const opqc_sycl_slhdsa* ctx) {
-    namespace ex = gpu::experiment;
     using Sp = gpu::Space<P>;
     constexpr std::size_t align = openpqc::gpu::WORKSPACE_ALIGN, word = sizeof(std::uint64_t);
     VerifyRoom r;
     r.ws = ctx->ws;
     r.batch = ctx->max_batch;
-    r.digits = (ctx->experiment & ex::VERIFY_TEAM) != 0 ? ex::verify_digits<P> : Sp::digits;
-    if ((ctx->experiment & ex::VERIFY_LAUNCH) == 0) return r;
-    r.bytes = {Sp::seeds, Sp::digest, Sp::roots, r.digits, Sp::ends, word};
+    r.bytes = {Sp::seeds, Sp::digest, Sp::roots, Sp::verify_digits, Sp::ends, word};
     std::size_t per_signature = 0;
     for (const std::size_t b : r.bytes) per_signature += b;
     const auto room = static_cast<std::size_t>(ctx->ws.ctx - ctx->mem);
     const std::size_t slack = r.bytes.size() * align + word;   // the sections' alignment; one more offset
-    // a launch stays below 2^31 work-items: k per signature in verify_fors, at most MAX_TEAM in verify_ht_team,
-    // whose last work-group may be padded
-    const std::size_t limit = (static_cast<std::size_t>(INT_MAX) - 256) / std::max<std::size_t>(P::k, ex::MAX_TEAM);
+    // a launch stays below 2^31 work-items: k per signature in verify_fors, at most MAX_TEAM in verify_ht, whose
+    // last work-group may be padded
+    const std::size_t limit = (static_cast<std::size_t>(INT_MAX) - 256) / std::max<std::size_t>(P::k, gpu::MAX_TEAM);
     const std::size_t fits = std::min(room > slack ? (room - slack) / per_signature : 0, limit);
     if (fits <= ctx->max_batch) return r;   // no gain: the context's sections
     r.batch = fits;
@@ -563,24 +555,11 @@ void wipe_verify(opqc_sycl_slhdsa* ctx, const VerifyRoom& room, std::size_t coun
     }
 }
 
-// The work-items per signature of a launch of `count` signatures on the context's variant: with VERIFY_TEAM,
-// verify_team if it is set, else from the size of the launch (team_for); at most len, a chain each, and at most
-// the largest work-group (verify_group). Without, 0: the library's verify_fors and verify_ht
-template <class P>
-unsigned team_of(const opqc_sycl_slhdsa* ctx, std::size_t count) {
-    namespace ex = gpu::experiment;
-    if ((ctx->experiment & ex::VERIFY_TEAM) == 0) return 0;
-    const unsigned team = ctx->verify_team != 0 ? ctx->verify_team
-                                                : ex::team_for(count, ctx->verify_items, Sizes<P>::len);
-    return std::min({team, Sizes<P>::len, ctx->verify_group});
-}
-
-// The launches of a verification call on the context's variant (verify_any): chunked's loop (Core's: a failed
-// context runs nothing, an exception fails it, a check at the end) with the variant's launch size, sections and
-// kernels, each launch followed by the zeroization of what it used
-int verify_variant(opqc_sycl_slhdsa* ctx, const std::uint8_t* sig, const CallMessages& m, const MessageInfo& info,
-                   const std::uint8_t* pk, bool one_key, std::int32_t* status, std::size_t n) {
-    const Lock lock(ctx->mutex);
+// The launches of a verification call (verify_any, which holds the lock): chunked's loop (Core's: a failed context
+// runs nothing, an exception fails it, a check at the end) with Verify's launch size and sections (verify_room),
+// each launch followed by the zeroization of what it used
+int verify_launches(opqc_sycl_slhdsa* ctx, const std::uint8_t* sig, const CallMessages& m, const MessageInfo& info,
+                    const std::uint8_t* pk, bool one_key, std::int32_t* status, std::size_t n) {
     if (ctx->check() != 0) return -2;
     with_set(ctx->param_set, [&](auto p) {
         using P = decltype(p);
@@ -591,12 +570,8 @@ int verify_variant(opqc_sycl_slhdsa* ctx, const std::uint8_t* sig, const CallMes
                 const std::size_t count = std::min(n - off, room.batch);
                 const gpu::Keys keys = gpu::public_keys<P>(one_key ? pk : pk + off * S::pk, one_key);
                 const gpu::MessageForm form = chunk_messages(ctx, m, info, off, count, room.ws.offsets);
-                const unsigned team = team_of<P>(ctx, count);
-                if (team == 0)
-                    gpu::verify<P>(ctx->queue, room.ws, sig + off * S::sig, keys, form, status + off, count);
-                else
-                    gpu::experiment::verify<P>(ctx->queue, room.ws, sig + off * S::sig, keys, form, status + off,
-                                               count, team, ctx->verify_group, room.digits);
+                gpu::verify<P>(ctx->queue, room.ws, sig + off * S::sig, keys, form, status + off, count,
+                               team_of<P>(ctx, count), ctx->verify_group);
                 wipe_verify<P>(ctx, room, count);
             }
             return 0;
@@ -604,20 +579,6 @@ int verify_variant(opqc_sycl_slhdsa* ctx, const std::uint8_t* sig, const CallMes
     });
     return ctx->check();
 }
-
-// The launches of a verification call: the result of the call on the context's variant (verify_variant), or
-// nothing for a context that verifies on the library's launches, as every context of an ordinary build does
-template <class... A>
-std::optional<int> verify_on_variant(opqc_sycl_slhdsa* ctx, A&&... a) {
-    if (ctx->experiment == 0) return std::nullopt;
-    return verify_variant(ctx, std::forward<A>(a)...);
-}
-#else
-template <class... A>
-constexpr std::optional<int> verify_on_variant(A&&...) {
-    return std::nullopt;
-}
-#endif // OPENPQC_SLHDSA_SYCL_EXPERIMENTS
 
 // Fail closed (openpqc_slhdsa_sycl.h, Status): queues the fill of the n results of a verification call with
 // OPENPQC_ERR_INVALID_SIGNATURE (Core's fill_status), also on a context that has failed, as far as the
@@ -659,19 +620,7 @@ int verify_any(opqc_sycl_slhdsa* ctx, const std::uint8_t* sig, const CallMessage
                      : -1;
     if (rc == 0) rc = fail_closed(ctx, status, n, false);
     if (rc == 0) rc = put_context(ctx, m, info);
-    const std::optional<int> on_variant =
-            rc == 0 ? verify_on_variant(ctx, sig, m, info, pk, one_key, status, n) : std::nullopt;
-    if (on_variant) {
-        rc = *on_variant;
-    } else if (rc == 0) {
-        rc = chunked(ctx, gpu::Kind::verify, n, [&](auto p, std::size_t off, std::size_t count) {
-            using P = decltype(p);
-            using S = Sizes<P>;
-            const gpu::Keys keys = gpu::public_keys<P>(one_key ? pk : pk + off * S::pk, one_key);
-            gpu::verify<P>(ctx->queue, ctx->ws, sig + off * S::sig, keys,
-                           chunk_messages(ctx, m, info, off, count, ctx->ws.offsets), status + off, count);
-        });
-    }
+    if (rc == 0) rc = verify_launches(ctx, sig, m, info, pk, one_key, status, n);
     if (rc != 0) fail_closed(ctx, usm(ctx, status) ? status : nullptr, n, true);   // behind the kernels that did run
     return rc;
 }
@@ -691,16 +640,13 @@ CallMessages internal_messages(const std::uint8_t* mprime, const std::uint64_t* 
 // The self-test of create (CREATE_SELF_TEST; its inputs and answers are in self_test.hpp), on the context's device,
 // through the calls' own paths: KeyGen (without the pair-wise consistency test), the deterministic signature,
 // and, in one call, the verification of the signature and of its tampered copy. The hashes of pk, sk and the
-// signature must be the CPU library's answers, and the verdicts 0 and OPENPQC_ERR_INVALID_SIGNATURE. In a build
-// with Verify's variants (OPENPQC_PERF_EXPERIMENTS) that call runs on the library's launches, and a second one
-// like it on both variants at once, whose kernels are those of each alone, with verdicts of its own: a variant
-// chosen later (opqc_sycl_slhdsa_set_experiment) then launches nothing that has not passed, and the context keeps
-// the variant it had. Its
-// device memory holds the inputs and, everywhere else, a pattern (0xA5: no answer and no verdict), so that only
-// what the kernels write can pass (device memory is not cleared when it is allocated, and an earlier
-// self-test's can come back at the same address); it is zeroed before it is freed, and freed on every way out,
-// an exception included. Afterwards the whole workspace is zeroized, so that the new context holds no value of
-// the test. Returns 0, OPENPQC_ERR_SELF_TEST, -1 (no device memory) or -2.
+// signature must be the CPU library's answers, and the verdicts 0 and OPENPQC_ERR_INVALID_SIGNATURE. Every team
+// size runs the same kernels (verify_ht takes it at run time). Its device memory holds the inputs and, everywhere
+// else, a pattern (0xA5: no answer and no verdict), so that only what the kernels write can pass (device memory is
+// not cleared when it is allocated, and an earlier self-test's can come back at the same address); it is zeroed
+// before it is freed, and freed on every way out, an exception included. Afterwards the whole workspace is
+// zeroized, so that the new context holds no value of the test. Returns 0, OPENPQC_ERR_SELF_TEST, -1 (no device
+// memory) or -2.
 int self_test(opqc_sycl_slhdsa* ctx) {
     namespace st = gpu::self_test;
     const st::Answers* answers = nullptr;
@@ -710,10 +656,10 @@ int self_test(opqc_sycl_slhdsa* ctx) {
     if (!answers) return OPENPQC_ERR_SELF_TEST;
     const SetSizes z = sizes_of(ctx);
     constexpr std::size_t M = st::MESSAGE_BYTES;
-    // device memory: the seeds | M twice | pk | sk | the signature and its tampered copy | 2 verdicts, and 2 more
-    // for the verification on the variants (every part 8-byte aligned: n, |pk|, |sk| and |SIG| are multiples of 8)
+    // device memory: the seeds | M twice | pk | sk | the signature and its tampered copy | 2 verdicts (every part
+    // 8-byte aligned: n, |pk|, |sk| and |SIG| are multiples of 8)
     const std::size_t o_msg = 128, o_pk = o_msg + 2 * M, o_sk = o_pk + z.pk, o_sig = o_sk + z.sk,
-                      o_st = o_sig + 2 * z.sig, total = o_st + 4 * sizeof(std::int32_t);
+                      o_st = o_sig + 2 * z.sig, total = o_st + 2 * sizeof(std::int32_t);
     static_assert((128 + 2 * st::MESSAGE_BYTES) % 8 == 0);
     // the device memory's host copy: the inputs, then the pattern (may throw: before the device memory exists)
     std::vector<std::uint8_t> h(total, std::uint8_t{0xA5});
@@ -768,22 +714,9 @@ int self_test(opqc_sycl_slhdsa* ctx) {
             h[o_sig + z.sig + z.n] ^= 1;   // the tampered signature
             rc = put(o_sig + z.sig, z.sig);
         }
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-        // (given back on every way out: the calls can throw)
-        struct Restore {
-            opqc_sycl_slhdsa* owner;
-            unsigned variant;
-            ~Restore() { owner->experiment = variant; }
-        } restore{ctx, ctx->experiment};
-        ctx->experiment = 0;
-#endif
         if (rc == 0) rc = verify_any(ctx, d + o_sig, m, d + o_pk, true, status, 2);
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-        ctx->experiment = gpu::experiment::ALL;
-        if (rc == 0) rc = verify_any(ctx, d + o_sig, m, d + o_pk, true, status + 2, 2);
-#endif
         if (rc == 0) rc = get(o_pk, z.pk + z.sk);
-        if (rc == 0) rc = get(o_st, 4 * sizeof(std::int32_t));
+        if (rc == 0) rc = get(o_st, 2 * sizeof(std::int32_t));
         const int wiped = memory.wipe();
         if (rc == 0) rc = wiped;
         ctx->wipe_workspace();
@@ -799,12 +732,9 @@ int self_test(opqc_sycl_slhdsa* ctx) {
     ok = ok && std::memcmp(hash, answers->sk.data(), 32) == 0;
     opqc_sha3_256(hash, &h[o_sig], z.sig);
     ok = ok && std::memcmp(hash, answers->sig.data(), 32) == 0;
-    std::int32_t verdicts[4];
+    std::int32_t verdicts[2];
     std::memcpy(verdicts, &h[o_st], sizeof verdicts);
     ok = ok && verdicts[0] == 0 && verdicts[1] == OPENPQC_ERR_INVALID_SIGNATURE;
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-    ok = ok && verdicts[2] == 0 && verdicts[3] == OPENPQC_ERR_INVALID_SIGNATURE;   // on the variants
-#endif
     return ok ? 0 : OPENPQC_ERR_SELF_TEST;
 }
 #endif // OPQC_SLHDSA_SYCL_SELF_TEST
@@ -988,25 +918,11 @@ extern "C" int opqc_sycl_slhdsa_memcpy_async(opqc_sycl_slhdsa* ctx, void* dst, c
     return openpqc::gpu::copy(ctx, dst, src, bytes, false);
 }
 
-#if defined(OPENPQC_SLHDSA_SYCL_EXPERIMENTS)
-// Verify's variant of the context's later calls (openpqc_slhdsa_sycl.h)
-extern "C" int opqc_sycl_slhdsa_set_experiment(opqc_sycl_slhdsa* ctx, unsigned variant) {
-    if (!ctx || variant > gpu::experiment::ALL) return -1;
-    const Lock lock(ctx->mutex);
-    ctx->experiment = variant;
-    return 0;
-}
-
-// Testing interfaces (openpqc_slhdsa_sycl.h): the variant that the contexts created from now on start with, and
-// the work-items per signature and the largest work-group of the context's later calls on VERIFY_TEAM
-extern "C" int opqc_sycl_slhdsa_testing_set_initial_experiment(unsigned variant) {
-    if (variant > gpu::experiment::ALL) return -1;
-    gpu::experiment::initial_experiment.store(variant);
-    return 0;
-}
+// Testing interface (openpqc_slhdsa_sycl.h): the work-items per signature and the largest work-group of the
+// context's later verification calls
 extern "C" int opqc_sycl_slhdsa_testing_set_verify_team(opqc_sycl_slhdsa* ctx, unsigned verify_team,
                                                         unsigned verify_group) {
-    if (!ctx || verify_team > gpu::experiment::MAX_TEAM) return -1;
+    if (!ctx || verify_team > gpu::MAX_TEAM) return -1;
     const Lock lock(ctx->mutex);
     if (verify_group > ctx->device_group) return -1;
     ctx->verify_team = verify_team;
@@ -1014,7 +930,7 @@ extern "C" int opqc_sycl_slhdsa_testing_set_verify_team(opqc_sycl_slhdsa* ctx, u
     return 0;
 }
 
-// The signatures that one launch of Verify holds on the context's variant
+// The signatures that one launch of Verify holds
 extern "C" std::size_t opqc_sycl_slhdsa_verify_batch(opqc_sycl_slhdsa* ctx) {
     if (!ctx) return 0;
     const Lock lock(ctx->mutex);
@@ -1023,7 +939,7 @@ extern "C" std::size_t opqc_sycl_slhdsa_verify_batch(opqc_sycl_slhdsa* ctx) {
     return batch;
 }
 
-// The work-items per signature of a launch of `count` signatures on the context's variant; 0: the library's
+// The work-items per signature of a launch of `count` signatures
 extern "C" unsigned opqc_sycl_slhdsa_verify_team(opqc_sycl_slhdsa* ctx, std::size_t count) {
     if (!ctx) return 0;
     const Lock lock(ctx->mutex);
@@ -1031,7 +947,6 @@ extern "C" unsigned opqc_sycl_slhdsa_verify_team(opqc_sycl_slhdsa* ctx, std::siz
     with_set(ctx->param_set, [&](auto p) { team = team_of<decltype(p)>(ctx, count); });
     return team;
 }
-#endif
 
 // ---------------------------------------------------------------------- the GPU API (openpqc/sycl.h)
 

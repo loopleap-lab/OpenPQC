@@ -165,14 +165,16 @@ void profile(opqc_sycl_slhdsa* ctx, int set, const char* name, std::size_t n, co
     }
     for (const bool one_key : {false, true}) {
         profile_op(mon, st, q, impl, set, name, one_key ? "verify-1key" : "verify", n, [&](auto& probe) {
-            gpu::verify<P>(q, ws, one_key ? sig1 : sig, gpu::public_keys<P>(pk, one_key), form, status, n, probe);
+            gpu::verify<P>(q, ws, one_key ? sig1 : sig, gpu::public_keys<P>(pk, one_key), form, status, n,
+                           team_of<P>(ctx, n), ctx->verify_group, probe);
             zeroize(probe, Kind::verify);
         });
     }
     // the signatures verify (a profile of wrong work would be worthless)
     std::vector<std::int32_t> h_status(n);
     for (const bool one_key : {false, true}) {
-        gpu::verify<P>(q, ws, one_key ? sig1 : sig, gpu::public_keys<P>(pk, one_key), form, status, n);
+        gpu::verify<P>(q, ws, one_key ? sig1 : sig, gpu::public_keys<P>(pk, one_key), form, status, n,
+                       team_of<P>(ctx, n), ctx->verify_group);
         q.memcpy(h_status.data(), status, 4 * n).wait();
         for (std::size_t i = 0; i < n; i++) {
             if (h_status[i] != 0) {

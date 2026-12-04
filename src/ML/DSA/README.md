@@ -29,9 +29,8 @@ section, algorithm and line numbers, and a GPU backend built from the same math 
 | [`sycl/keygen.hpp`](sycl/keygen.hpp), [`sycl/sign.hpp`](sycl/sign.hpp), [`sycl/verify.hpp`](sycl/verify.hpp) | GPU backend (SYCL 2020) | The stages of Algorithms 6, 7 and 8 |
 | [`sycl/sampling.hpp`](sycl/sampling.hpp), [`sycl/crypto_functions.hpp`](sycl/crypto_functions.hpp), [`sycl/polynomials.hpp`](sycl/polynomials.hpp) | GPU backend (SYCL 2020) | ExpandA, ExpandS, ExpandMask and SampleInBall as hashing stages; mu and tr; the NTTs of a team of work-items |
 | [`sycl/workspace.hpp`](sycl/workspace.hpp), [`sycl/pct.hpp`](sycl/pct.hpp) | GPU backend (SYCL 2020) | The device workspace, the sections each operation zeroizes, the signing schedule and the shape of the launches; KeyGen's pair-wise consistency test |
-| [`sycl/experiments.hpp`](sycl/experiments.hpp) | GPU backend (SYCL 2020) | The launch variants of builds with `OPENPQC_PERF_EXPERIMENTS` ([Experiments](#experiments)) |
 | [`sycl/self_test.hpp`](sycl/self_test.hpp) | GPU backend (C++20) | The inputs and known answers of the self-test that the backend's create runs in FIPS 140-3 mode (or with the developer definition) |
-| [`sycl/in_step.hpp`](sycl/in_step.hpp) | GPU backend (C++20) | SampleInBall and HintBitUnpack in the same passes for every input, for a variant of the backend in experiment builds ([Experiments](#experiments)) |
+| [`sycl/in_step.hpp`](sycl/in_step.hpp) | GPU backend (C++20) | SampleInBall and HintBitUnpack in the same passes for every input, for Verify's larger launches ([Experiments](#experiments)) |
 | [`CMakeLists.txt`](CMakeLists.txt) | build | The C API's objects for `openpqc`, the test libraries, the testing interfaces and the GPU backend ([Build](#build)) |
 
 The bit packing that FIPS 203 and FIPS 204 share is in `../math/ml_bitpack.h`; SHAKE, SHA-2, the pre-hash functions
@@ -423,8 +422,14 @@ choices below.
 - **Hashing stages** run one work-item per sponge across the batch: the k·l RejNTTPoly streams of ExpandA, the l + k
   RejBoundedPoly streams of ExpandS, the l streams of ExpandMask, and the single hashes (tr, μ, ρ″, c̃ with
   SampleInBall). Messages of any length are hashed on the device, block by block (`Core/sycl/opqc_sycl_sponge.hpp`).
-  ExpandS stores η − z as one byte, 16 coefficients per 16-byte store, as ExpandA collects its coefficients. The
-  challenge stage runs the math core's `mldsa_sample_in_ball`.
+  ExpandS stores η − z as one byte, 16 coefficients per 16-byte store, as ExpandA collects its coefficients. Sign's
+  challenge stage runs the math core's `mldsa_sample_in_ball`; Verify's launches of 4 signatures and more unpack the
+  hints, and of 48 and more sample the challenge, in the same passes for every input and in registers
+  (`sycl/in_step.hpp`), so that the work-items of a warp stay in step.
+- **Shared launches:** while a call is small (up to 16 operations per compute unit of the device), stages that need
+  nothing of each other share a launch, each kind of work in work-groups of its own: KeyGen ExpandA with ExpandS;
+  Verify tr with ExpandA and with the hints and the challenge, then the arithmetic with μ (`together`,
+  `mldsa_internal.hpp`). Sign keeps a launch per stage.
 - **Arithmetic stages** run a team of 32 work-items per operation. Work-item g owns coefficients 8g … 8g+7 of every
   polynomial (one chunk of `ml_pack8`) for all coefficient-wise steps. For the NTTs it keeps 8 coefficients in
   registers and computes the three layers that combine two of its own coefficients; between three such mappings the
@@ -705,14 +710,9 @@ line 28).
   self-test's answers, two host threads on one context, and malformed private keys mixed with well-formed ones in
   launches of 3 for every signing function (an all-zero signature and `OPENPQC_ERR_INVALID_SECRET_KEY` in status, or
   as the result of a call without one; the others the CPU's signatures, or valid hedged ones).
-- In a build with `OPENPQC_PERF_EXPERIMENTS`: `mldsa_sycl_variant1` to `mldsa_sycl_variant3` run `mldsa_sycl` on each
-  variant of the backend ([Experiments](#experiments)); `mldsa_sycl_variants` compares every variant with the
-  library's kernels byte for byte (keys, the three kinds of signatures with a refused key among them, and the
-  verdicts on signatures changed in c̃, in z and, in six ways, in the hints, among them the two encodings of the same
-  hints that Algorithm 21 refuses), in launches on both sides of every size at which a variant switches, and with
-  SampleInBall's passes cut short so that challenges take its way back to the scheme's function;
-  `mldsa_sycl_in_step` compares the two in-step functions with the scheme's on the host, for 6 million hint
-  encodings and 1.5 million challenges.
+- `mldsa_sycl_in_step` compares the two in-step functions with the scheme's on the host, for 6 million hint
+  encodings and 1.5 million challenges, with SampleInBall's passes cut short too, so that challenges take its way
+  back to the scheme's function.
 - `mldsa_sycl_sticky`: -2 in the round of the fault, no endless loop (a watchdog fails the test after 60 s), no
   process termination; then every call, sync and copy returns -2, refused arguments still -1, the other context on
   the device fails too, and a new create fails. The fault comes from a signature placed 8 bytes before the end of a
@@ -730,13 +730,13 @@ line 28).
   call returns -6, that pair's keys are zero and the others are the CPU's keys), create's self-test and a create whose
   lock throws (Core's count of USM allocations, a count compiled into tests only, must be 0 after every case), and
   `sign_stats` after calls that are refused or launch nothing; in a FIPS build `_nopct` compiles the backend with
-  `OPENPQC_FIPS140_3` alone, fails unless that turns both tests on, and runs their cases on it. In a build with the
-  variants (`OPENPQC_PERF_EXPERIMENTS`; [Experiments](#experiments)) both compile the backend with them and run
-  every case but create's on each: the library's kernels, the three variants, and both variants with the in-step
-  kernels in launches of every size (in chunks of 2 the backend would not take them), with the launches per chunk of
-  each; and where the backend has create's self-test they check that it launched every kernel that KeyGen, signing
-  and verification then launch on any variant, in calls of 1, 5 and 50 operations and of the first size too large
-  for a shared launch (769 on an RTX 2080 SUPER; left out where no launch of at most 4096 reaches it).
+  `OPENPQC_FIPS140_3` alone, fails unless that turns both tests on, and runs their cases on it. Both run every case
+  but create's on three launch shapes, with the launches per chunk of each: the context's own (shared, in chunks as
+  small as these), launches of their own with the in-step kernels, as calls too large to share have them, and
+  shared launches with the in-step kernels (in chunks of 2 the backend would not take them); and where the backend
+  has create's self-test they check that it launched every kernel that KeyGen, signing and verification then
+  launch, in calls of 1, 5 and 50 operations and of the first size too large for a shared launch (769 on an RTX
+  2080 SUPER; left out where no launch of at most 4096 reaches it).
 
 ### Mutation checks
 
@@ -761,10 +761,10 @@ Algorithm 7, line 28 fails 13 vectors (in a FIPS build the module's self-test al
 the check of the number of hints), a Sign that ignores the range check of `sk_decode` fails the 6 malformed private
 keys, and a refusal that does not zero the signature fails them too; `mldsa_fresh` fails when KeyGen or hedged Sign
 reuses its random value, or when Core reports randomness without writing it; `mldsa_regs_asm` fails with Clang 23 on
-an `H` without the empty assembler statement and `disable_tail_calls` (a jump to the sponge at -O1 to -Os). In a
-build with the variants, `mldsa_sycl_faults` fails when create's self-test leaves out its two runs of the in-step
-kernels in launches that are not shared: it has then launched 24 of the 26 kernels that the calls launch (a scratch
-copy of the backend, RTX 2080 SUPER, DPC++).
+an `H` without the empty assembler statement and `disable_tail_calls` (a jump to the sponge at -O1 to -Os). While
+the shared and in-step launches were variants of experiment builds, `mldsa_sycl_faults` failed when create's
+self-test left out its two runs of the in-step kernels in launches that are not shared: it had then launched 24 of
+the 26 kernels that the calls launch (a scratch copy of the backend, RTX 2080 SUPER, DPC++).
 
 ## Performance
 
@@ -993,31 +993,31 @@ GPU's cache. At batch 4096 (RTX 3050, cooled to 65 °C), Sign is 1.3–1.5× fas
 361 k → 845 k per second); for Verify, ExpandA was the largest stage. At small batches the operations are
 latency-bound and gain little.
 
-**Shared launches, and the hints and the challenge in step (experiment builds only).** A build with
-`OPENPQC_PERF_EXPERIMENTS` holds two variants of the backend, which a context runs after
-`opqc_sycl_mldsa_set_experiment` (`sycl/openpqc_mldsa_sycl.h`) and which give the library's bytes
-(`mldsa_sycl_variant1`–`3`, `mldsa_sycl_variants`, `mldsa_sycl_in_step`). In the first, stages that need nothing of
-each other share a launch, each kind of work in work-groups of its own: KeyGen ExpandA with ExpandS; Verify tr with
+**Shared launches, and the hints and the challenge in step (part of the library).** Measured first as two
+variants of an experiment build, which gave the library's bytes. In the first, stages that need nothing of each
+other share a launch, each kind of work in work-groups of its own: KeyGen ExpandA with ExpandS; Verify tr with
 ExpandA and with the hints and the challenge, then the arithmetic with μ; Sign μ and ρ″ with ExpandA and the NTTs
 of the key. Only in calls of up to 16 operations per compute unit of the device: larger calls and several contexts
-lost with shared launches where they were measured. In the second, Verify unpacks the hints, and
-Verify and Sign's rounds sample the challenge, in the same passes for every input and in registers
-(`sycl/in_step.hpp`): the scheme's functions have loops whose lengths depend on the data, which the
-work-items of a warp leave at different times, and they build their result in device memory a byte or a word at a
-time. The second is taken from 4 signatures (hints) and 48 work-items (challenge) in a launch; below that the
-scheme's functions are faster. Both variants are taken on GPU devices only, of any vendor: a CPU device has no
-warps, and AdaptiveCpp's OpenMP device ran calls of 512 operations up to 10 % slower with the first, up to 8 %
-with the second, and Verify 1.15 to 1.39 times as long with both
-([bench](../../../bench/README.md#the-launch-variants-on-a-device)). Measured on one machine only, an RTX 2080 SUPER
-under DPC++, kernels only, both variants against the library's kernels in the same build, ML-DSA-44 / -65 / -87: one KeyGen 1.27 / 1.21 / 1.17×
-faster, one Sign 1.06 / 1.16 / 1.11×, one Verify 1.63 / 1.53 / 1.40×; Verify of 32 signatures 2.36 / 2.03 / 1.91×
-and of 512 1.56 / 1.60 / 1.47×; at 32,768 Sign 1.10 / 1.09 / 1.08× and Verify 1.11 / 1.11 / 1.07×, KeyGen
-unchanged from 1,024 on. The sizes at which the variants switch are fitted to that card, and a little too high
-for KeyGen: in a call of 768 operations, the largest whose launches are shared there, ML-DSA-65 and -87 KeyGen took
-1.04 to 1.06 times as long as on the library's kernels (DPC++ and AdaptiveCpp). KeyGen's pair-wise
-consistency test keeps the library's kernels. `mldsa_sycl_faults` runs its cases on every variant, and create's
-self-test, where a build has it, launches the variants' kernels too: six runs for one, since the size of a launch
-decides between kernels and the test's launches are small ([GPU tests](#gpu-tests)).
+lost with shared launches where they were measured. In the second, Verify unpacks the hints, and Verify and Sign's
+rounds sample the challenge, in the same passes for every input and in registers (`sycl/in_step.hpp`): the scheme's
+functions have loops whose lengths depend on the data, which the work-items of a warp leave at different times,
+and they build their result in device memory a byte or a word at a time. The second is taken from 4 signatures
+(hints) and 48 work-items (challenge) in a launch; below that the scheme's functions are faster. Measured on an RTX
+2080 SUPER under DPC++, kernels only, both variants against the earlier kernels in the same build, ML-DSA-44 / -65
+/ -87: one KeyGen 1.27 / 1.21 / 1.17× faster, one Sign 1.06 / 1.16 / 1.11×, one Verify 1.63 / 1.53 / 1.40×; Verify
+of 32 signatures 2.36 / 2.03 / 1.91× and of 512 1.56 / 1.60 / 1.47×; at 32,768 Sign 1.10 / 1.09 / 1.08× and Verify
+1.11 / 1.11 / 1.07×, KeyGen unchanged from 1,024 on. On an H100 (the campaign of December 2026) KeyGen's shared
+launch gained 5 to 21 % and Verify's launches 1.4 to 2.3 times up to 1,024 operations, Sign's 0 to 4 %. The library
+took KeyGen's shared launch and Verify's shared and in-step launches; Sign keeps a launch per stage and the scheme's
+SampleInBall, whose few percent were not worth the code. The sizes at which the launches switch are fitted to the
+RTX 2080 SUPER, and a little too high for KeyGen: in a call of 768 operations, the largest whose launches are shared
+there, ML-DSA-65 and -87 KeyGen took 1.04 to 1.06 times as long as with launches of their own (DPC++ and
+AdaptiveCpp). Every device takes them: a CPU device has no warps, and AdaptiveCpp's OpenMP device ran calls of 512
+operations up to 10 % slower with shared launches, up to 8 % with the in-step functions, and Verify 1.15 to 1.39
+times as long with both ([bench](../../../bench/README.md#the-launch-variants-on-a-device)); the library keeps one
+set of rules for every device. KeyGen's pair-wise consistency test verifies with the launches of a call of its size.
+Create's self-test launches every kind of kernel: six runs, since the size of a launch decides between kernels and
+the test's launches are small ([GPU tests](#gpu-tests)).
 
 ## Limits
 

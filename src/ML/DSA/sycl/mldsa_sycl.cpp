@@ -68,11 +68,11 @@
 #include "ML/DSA/sycl/self_test.hpp"
 #endif
 
-// The device code, in reading order: each part includes the ones it builds on. In a build with
-// OPENPQC_PERF_EXPERIMENTS, sampling.hpp includes in_step.hpp and mldsa_internal.hpp includes experiments.hpp.
+// The device code, in reading order: each part includes the ones it builds on
 #include "ML/DSA/sycl/workspace.hpp"
 #include "ML/DSA/sycl/polynomials.hpp"
 #include "ML/DSA/sycl/crypto_functions.hpp"
+#include "ML/DSA/sycl/in_step.hpp"
 #include "ML/DSA/sycl/sampling.hpp"
 #include "ML/DSA/sycl/keygen.hpp"
 #include "ML/DSA/sycl/sign.hpp"
@@ -105,10 +105,7 @@ struct opqc_sycl_mldsa : openpqc::gpu::Context<gpu::SECTIONS> {
     Workspace ws{};
     gpu::Schedule schedule;
     gpu::SignStats stats;
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-    gpu::Variant experiment;   // the variant the calls run (set_variant): the library's kernels at first
-    unsigned takes = 0;        // the variants that the context's device takes (experiment::taken_on)
-#endif
+    gpu::LaunchShape shape;   // what decides the launches of KeyGen and Verify besides a call's size (size_shape)
 
     opqc_sycl_mldsa(const sycl::device& dev, int lvl, std::size_t batch, const sycl::context* app)
         : openpqc::gpu::Context<gpu::SECTIONS>(dev, batch, app), level(lvl) {}
@@ -119,30 +116,11 @@ namespace {
 using openpqc::gpu::guarded;
 using openpqc::gpu::Lock;
 
-// The launches of a call: the one place that says which kernels a call of the context launches. The operations
-// of mldsa_internal.hpp take a Variant: the library's kernels ({}), or, in a build with OPENPQC_PERF_EXPERIMENTS
-// and on a context that has been given one, a launch variant of experiments.hpp. Every call passes
-// variant_of(ctx); create takes the variants of its device (adopt_variants).
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-// The variant of the context's calls
-inline gpu::Variant variant_of(const opqc_sycl_mldsa* ctx) { return ctx->experiment; }
-
-// The variant that the context's calls run from now on: what `kinds` has of the variants that the context's
-// device takes (experiment::taken_on: a GPU takes them, no other device)
-void set_variant(opqc_sycl_mldsa* ctx, unsigned kinds) { ctx->experiment.kinds = kinds & ctx->takes; }
-
-// The variants that the new context's device takes, the work-items that fill the device (1024 per compute unit:
-// experiment::shares), and the variant that the context's calls start with
-void adopt_variants(opqc_sycl_mldsa* ctx, const sycl::device& dev) {
-    ctx->takes = gpu::experiment::taken_on(dev.is_gpu() || gpu::experiment::any_device.load());
-    ctx->experiment.device_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
-    set_variant(ctx, gpu::experiment::initial_experiment.load());
+// The launch shape of a new context's calls (mldsa_internal.hpp, LaunchShape): the work-items that fill its device,
+// 1024 per compute unit (shares)
+void size_shape(opqc_sycl_mldsa* ctx, const sycl::device& dev) {
+    ctx->shape.device_items = std::size_t{1024} * dev.get_info<sycl::info::device::max_compute_units>();
 }
-#else
-// The variant of the context's calls: the library's kernels in a build without the variants
-inline gpu::Variant variant_of(const opqc_sycl_mldsa*) { return {}; }
-inline void adopt_variants(opqc_sycl_mldsa*, const sycl::device&) {}
-#endif
 
 // Zeroizes the given secret sections of the first `ops` operations and `slots` slots; the
 // memsets are queued behind the operation that used them.
@@ -270,11 +248,11 @@ int sign_any(opqc_sycl_mldsa* ctx, std::uint8_t* sig, gpu::Messages msgs, const 
                 const gpu::Messages part = openpqc::gpu::chunk(msgs, off);
                 slots = gpu::sign<P, true>(ctx->queue, ctx->ws, ctx->schedule, ctx->max_batch, ctx->stats,
                                            sig + off * S::sig, keys, key_step, part, nullptr, rnd + off * 32, st, m,
-                                           gpu::NoProbe{}, variant_of(ctx));
+                                           gpu::NoProbe{});
             } else {
                 slots = gpu::sign<P, false>(ctx->queue, ctx->ws, ctx->schedule, ctx->max_batch, ctx->stats,
                                             sig + off * S::sig, keys, key_step, msgs, mu + off * 64, rnd + off * 32,
-                                            st, m, gpu::NoProbe{}, variant_of(ctx));
+                                            st, m, gpu::NoProbe{});
             }
         });
         return slots;
@@ -352,10 +330,10 @@ int verify_any(opqc_sycl_mldsa* ctx, const std::uint8_t* sig, gpu::Messages msgs
                 if (msgs.msg) {
                     const gpu::Messages part = openpqc::gpu::chunk(msgs, off);
                     gpu::verify<P, true>(ctx->queue, ctx->ws, sig + off * S::sig, part, nullptr, keys, key_step,
-                                         status + off, m, variant_of(ctx));
+                                         status + off, m, ctx->shape);
                 } else {
                     gpu::verify<P, false>(ctx->queue, ctx->ws, sig + off * S::sig, msgs, mu + off * 64, keys,
-                                          key_step, status + off, m, variant_of(ctx));
+                                          key_step, status + off, m, ctx->shape);
                 }
             });
             return m;   // a slot per operation (SLOT_SECTIONS)
@@ -373,15 +351,14 @@ int verify_any(opqc_sycl_mldsa* ctx, const std::uint8_t* sig, gpu::Messages msgs
 // with its context string under that key, and, in one call, the verification of that signature
 // and of a copy with one bit flipped (FIPS 204, Algorithms 2, 3 and 6-8). The SHA3-256 hashes of
 // pk, sk and the signature must be the CPU library's, and the status entries of the signature and
-// of the two verifications 0, 0 and OPENPQC_ERR_INVALID_SIGNATURE. That is one run, on the library's
-// kernels. In a build with the variants (OPENPQC_PERF_EXPERIMENTS), on a device that takes them, five
-// more runs follow, so that the test has launched every kernel that a call of the context can, on
-// whatever variant: launches that are shared; the same with the hints and c in step, and with the
-// hints alone; and the in-step kernels in launches that are not shared. The size of a launch decides
-// between these in a call, and the test's launches are of one and two operations: each run sets what
-// the size would decide (Variant) and takes its answers as the first does. A run makes the key pair
-// and the signature only if their kernels are new in it; otherwise it verifies with those of the
-// first run. The context keeps the variant it had. Its device memory holds
+// of the two verifications 0, 0 and OPENPQC_ERR_INVALID_SIGNATURE. Six runs, so that the test has launched
+// every kernel that a call of the context can: KeyGen and Verify in launches of their own, as large calls have
+// them; in launches that are shared, as small calls have them; the same with the hints and c in step, and with
+// the hints alone; and the in-step kernels in launches that are not shared. The size of a launch decides between
+// these in a call, and the test's launches are of one and two operations: each run sets what the size would
+// decide (LaunchShape) and takes its answers as the first does. A run makes the key pair and the signature
+// only if their kernels are new in it (Sign has one kind of launches); otherwise it verifies with those of the
+// first run. The context keeps the launch shape it had. Its device memory holds
 // no secret. All of it but the inputs is set to a pattern first (0xA5: no answer, and no status
 // the test accepts), so that only what the kernels write can pass: device memory is not cleared
 // when it is allocated, and the memory of an earlier self-test, with its answers, can come back at
@@ -451,44 +428,32 @@ int self_test(opqc_sycl_mldsa* ctx) {
     const auto get = [&](std::size_t off, std::size_t bytes) {
         return openpqc::gpu::copy(ctx, h.data() + off, d + off, bytes, true);
     };
-    // The runs: which kernels (kinds), and what the size of a launch would decide: whether launches are shared,
-    // and whether the hints and c are taken in step. `keys`, `signs`: whether the run makes the key pair and the
-    // signature, or takes those of the first run.
+    // The runs: what the size of a launch would decide: whether launches are shared, and whether the hints and c
+    // are taken in step. `keys`, `signs`: whether the run makes the key pair and the signature, or takes those of
+    // the first run.
     struct Run {
-        unsigned kinds;
         bool shared, hints, ball, keys, signs;
     };
-    std::vector<Run> runs = {{0, false, false, false, true, true}};   // the library's kernels
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
+    const Run runs[] = {{false, false, false, true, true},     // launches of their own
+                        {true, false, false, true, false},     // shared launches
+                        {true, true, true, false, false},      //   with the hints and c in step
+                        {true, true, false, false, false},     //   with the hints in step
+                        {false, true, true, false, false},     // in step, not shared
+                        {false, true, false, false, false}};
     // (given back on every way out: the calls below can throw, as taking the context's lock can)
     struct Restore {
         opqc_sycl_mldsa* owner;
-        gpu::Variant variant;
-        ~Restore() { owner->experiment = variant; }
-    } restore{ctx, ctx->experiment};
-    {
-        namespace ex = gpu::experiment;
-        const Run on_variants[] = {{ex::TOGETHER, true, false, false, true, true},    // shared launches
-                                   {ex::ALL, true, true, true, false, true},          //   with the hints and c in step
-                                   {ex::ALL, true, true, false, false, false},        //   with the hints in step
-                                   {ex::IN_STEP, false, true, true, false, false},    // in step, not shared
-                                   {ex::IN_STEP, false, true, false, false, false}};
-        for (const Run& run : on_variants) {   // those that the context's device takes (set_variant)
-            if ((run.kinds & ~ctx->takes) == 0) runs.push_back(run);
-        }
-    }
-#endif
+        gpu::LaunchShape shape;
+        ~Restore() { owner->shape = shape; }
+    } restore{ctx, ctx->shape};
     std::vector<std::uint8_t> first;   // pk, sk and the signature of the first run, once they are the answers
     int rc = 0;
     bool ok = true;
-    for (std::size_t r = 0; r < runs.size() && rc == 0 && ok; r++) {
+    for (std::size_t r = 0; r < std::size(runs) && rc == 0 && ok; r++) {
         const Run& run = runs[r];
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-        ctx->experiment.kinds = run.kinds;
-        ctx->experiment.device_items = run.shared ? SIZE_MAX : 0;
-        ctx->experiment.hints_from = run.hints ? 1 : SIZE_MAX;
-        ctx->experiment.ball_from = run.ball ? 1 : SIZE_MAX;
-#endif
+        ctx->shape.device_items = run.shared ? SIZE_MAX : 0;
+        ctx->shape.hints_from = run.hints ? 1 : SIZE_MAX;
+        ctx->shape.ball_from = run.ball ? 1 : SIZE_MAX;
         // the outputs: the pattern again, but for a key pair and a signature that the run does not make
         std::fill(h.begin() + static_cast<std::ptrdiff_t>(o_pk), h.end(), std::uint8_t{0xA5});
         if (!run.keys) {
@@ -622,7 +587,7 @@ int create_context(opqc_sycl_mldsa** out, int level, std::size_t max_batch, int 
                             words(gpu::BAD_KEY),
                             at(gpu::PCT_ZERO),    at(gpu::PCT_SIG),  reinterpret_cast<std::int32_t*>(at(gpu::PCT_STATUS)),
                             extra,                reinterpret_cast<std::uint32_t*>(extra + 256)};
-        adopt_variants(ctx.get(), dev);   // before the self-test
+        size_shape(ctx.get(), dev);   // before the self-test
 #if OPQC_MLDSA_SYCL_SELF_TEST
         const int rc = self_test(ctx.get());
         if (rc != 0) return rc;
@@ -675,31 +640,14 @@ extern "C" int opqc_sycl_mldsa_sign_stats(const opqc_sycl_mldsa* ctx, std::size_
     return 0;
 }
 
-#if defined(OPENPQC_MLDSA_SYCL_EXPERIMENTS)
-// The variant of the context's later calls (openpqc_mldsa_sycl.h)
-extern "C" int opqc_sycl_mldsa_set_experiment(opqc_sycl_mldsa* ctx, unsigned variant) {
-    if (!ctx || variant > gpu::experiment::ALL) return -1;
-    const Lock lock(ctx->mutex);
-    set_variant(ctx, variant);
-    return 0;
-}
-
-// Testing interfaces (openpqc_mldsa_sycl.h): the variant that the contexts created from now on start with,
-// whether they take every variant on any device, and the bytes of H's output that the in-step SampleInBall of
-// the context's later calls may take
-extern "C" int opqc_sycl_mldsa_testing_set_initial_experiment(unsigned variant) {
-    if (variant > gpu::experiment::ALL) return -1;
-    gpu::experiment::initial_experiment.store(variant);
-    return 0;
-}
-extern "C" void opqc_sycl_mldsa_testing_set_any_device(int any) { gpu::experiment::any_device.store(any != 0); }
+// Testing interface (openpqc_mldsa_sycl.h): the bytes of H's output that the in-step SampleInBall of the
+// context's later calls may take
 extern "C" int opqc_sycl_mldsa_testing_set_ball_bytes(opqc_sycl_mldsa* ctx, unsigned ball_bytes) {
     if (!ctx || ball_bytes > 128) return -1;
     const Lock lock(ctx->mutex);
-    ctx->experiment.ball_bytes = ball_bytes == 0 ? 128 : ball_bytes;
+    ctx->shape.ball_bytes = ball_bytes == 0 ? 128 : ball_bytes;
     return 0;
 }
-#endif
 
 namespace {
 
@@ -743,10 +691,10 @@ extern "C" int opqc_sycl_mldsa_keypair_derand(opqc_sycl_mldsa* ctx, std::uint8_t
             using P = decltype(p);
             std::uint8_t* pk_chunk = pk + off * Sizes<P>::pk;
             std::uint8_t* sk_chunk = sk + off * Sizes<P>::sk;
-            gpu::keygen<P>(ctx->queue, ctx->ws, pk_chunk, sk_chunk, seeds + off * 32, m, variant_of(ctx));
+            gpu::keygen<P>(ctx->queue, ctx->ws, pk_chunk, sk_chunk, seeds + off * 32, m, ctx->shape);
             if constexpr (gpu::KEYGEN_PCT)
                 slots = gpu::keygen_pct<P>(ctx->queue, ctx->ws, ctx->schedule, ctx->max_batch, pk_chunk, sk_chunk, m,
-                                           failed_pairs);
+                                           failed_pairs, ctx->shape);
         });
         return slots;
     });

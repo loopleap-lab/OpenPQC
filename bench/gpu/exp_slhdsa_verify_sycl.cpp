@@ -1,14 +1,14 @@
 // Copyright (c) The OpenPQC project authors
 // SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
 //
-// exp_slhdsa_verify_sycl.cpp  --  experiment: SLH-DSA verification on the backend's variants, checked against
-// the CPU library's verdicts and timed (built with OPENPQC_PERF_EXPERIMENTS)
+// exp_slhdsa_verify_sycl.cpp  --  experiment: SLH-DSA verification with every size of Verify's teams, checked
+// against the CPU library's verdicts and timed (built with OPENPQC_PERF_EXPERIMENTS)
 //
 // usage: exp_slhdsa_verify_sycl check [sets=all] [device=-1]
-//        exp_slhdsa_verify_sycl [set=3] [sizes=64,512,4096] [variants=0,3] [teams=0] [max_batch=0] [lanes=1]
+//        exp_slhdsa_verify_sycl [set=3] [sizes=64,512,4096] [teams=0] [max_batch=0] [lanes=1]
 //                               [passes=2] [trials=5] [cool_to_c=0] [device=-1] [modes=kernel,turn,ordered]
-// variants: the sums that opqc_sycl_slhdsa_set_experiment takes (1 Verify's own launch size, 2 a team of
-// work-items per signature). teams: with 2, the work-items per signature; 0: the backend's choice. max_batch:
+// teams: the work-items per signature (opqc_sycl_slhdsa_testing_set_verify_team); 0: the backend's choice
+// (team_for, SLH/DSA/sycl/hypertree.hpp), which this experiment measured. max_batch:
 // the contexts' (0: the GPU API's default, 32 for an "s" set, 256 for an "f" set). A lane is a context of its
 // own with its buffers; the modes are those of exp_overlap_sycl.cpp. Prints CSV; a row whose verdicts are not
 // all "valid" is reported and counted. check: see check_set.
@@ -128,8 +128,7 @@ struct Lane {
               "copy");
     }
     void sync() const { check(opqc_sycl_slhdsa_sync(ctx), "sync"); }
-    void variant(unsigned v, unsigned team, unsigned group = 0) const {
-        check(opqc_sycl_slhdsa_set_experiment(ctx, v), "variant");
+    void teams(unsigned team, unsigned group = 0) const {
         check(opqc_sycl_slhdsa_testing_set_verify_team(ctx, team, group), "team and work-group");
     }
     // the verdicts of the last call, read back
@@ -141,8 +140,8 @@ struct Lane {
     }
 };
 
-// `count` key pairs and their signatures of random 32-byte messages (pure, with ctxstr), made on the device by
-// the library's launches; with ph != 0, pre-hash signatures of those 32 bytes as PH(M)
+// `count` key pairs and their signatures of random 32-byte messages (pure, with ctxstr), made on the device; with
+// ph != 0, pre-hash signatures of those 32 bytes as PH(M)
 struct Signed {
     Bytes pk, msg, sig;
 };
@@ -150,7 +149,6 @@ Signed sign_on_device(const Set& s, std::size_t count, std::size_t max_batch, in
                       int ph, std::uint64_t seed) {
     opqc_sycl_slhdsa* ctx = nullptr;
     check(opqc_sycl_slhdsa_create(&ctx, s.id, max_batch, device), "the signing context");
-    check(opqc_sycl_slhdsa_set_experiment(ctx, 0), "variant");
     const auto dev = [&](std::size_t bytes) {
         auto* p = static_cast<std::uint8_t*>(opqc_sycl_slhdsa_malloc(ctx, bytes));
         if (!p) check(-1, "device memory");
@@ -259,8 +257,8 @@ std::vector<std::int32_t> cpu_verdicts(const Set& s, const Cases& c, const Bytes
 unsigned failures = 0;
 
 // Compares the verdicts of the lane's last call with the expected ones
-void expect(const Lane& l, const std::vector<std::int32_t>& expected, std::size_t n, const char* what, unsigned variant,
-            unsigned team, unsigned group = 0) {
+void expect(const Lane& l, const std::vector<std::int32_t>& expected, std::size_t n, const char* what, unsigned team,
+            unsigned group = 0) {
     const auto got = l.verdicts(n);
     std::size_t differ = 0, first = n;
     for (std::size_t i = 0; i < n; i++) {
@@ -268,22 +266,21 @@ void expect(const Lane& l, const std::vector<std::int32_t>& expected, std::size_
     }
     if (differ == 0) return;
     failures++;
-    std::fprintf(stderr, "FAIL %s: %s, variant %u, team %u, work-groups of at most %u: %zu of %zu verdicts differ, "
+    std::fprintf(stderr, "FAIL %s: %s, team %u, work-groups of at most %u: %zu of %zu verdicts differ, "
                          "the first at %zu (%d for %d)\n",
-                 l.s.name, what, variant, team, group, differ, n, first, got[first], expected[first % expected.size()]);
+                 l.s.name, what, team, group, differ, n, first, got[first], expected[first % expected.size()]);
 }
 
-// Every variant, with every team size, gives the CPU library's verdicts on the cases of make_cases:
+// Every team size gives the CPU library's verdicts on the cases of make_cases:
 //   - with work-groups as large as the device allows, and with smaller limits (37 and 128 work-items), as a device
 //     with a low limit would have them;
 //   - in one call, in a context with the API's default max_batch and in one with max_batch 1, where the cases
-//     are repeated until a call with Verify's own launch size is three launches, the last one ragged (and the
-//     variants without it, which then launch every signature alone, take the first 64 cases);
+//     are repeated until a call with Verify's own launch size is three launches, the last one ragged;
 //   - in calls of 37 (small launches: the team size that the backend chooses);
 //   - under one key for all (verify_one_key), where all but a few verdicts are "invalid";
 //   - as pre-hash signatures (prehash_verify), against "valid" where nothing was changed and "invalid" elsewhere.
-// Signing in a context gives the same bytes before and after its verifications, and the arguments that
-// opqc_sycl_slhdsa_set_experiment and the testing interfaces must refuse are refused.
+// Signing in a context gives the same bytes before and after its verifications, and the arguments that the
+// testing interface must refuse are refused.
 void check_set(const Set& s, int device) {
     const Bytes ctxstr = {'e', 'x', 'p'};
     // (not a multiple of 3: a case under the first key is then also among those left as signed)
@@ -313,7 +310,6 @@ void check_set(const Set& s, int device) {
         {
             Lane probe(s, max_batch, 1, device, false);
             if (!probe.ok) check(-1, "context");
-            probe.variant(1, 0);
             const std::size_t own = opqc_sycl_slhdsa_verify_batch(probe.ctx);
             if (own <= max_batch) check(-1, "Verify's own launch holds more than max_batch");
             if (max_batch == 1) total = std::max(total, 3 * own - 11);
@@ -335,7 +331,7 @@ void check_set(const Set& s, int device) {
         const Bytes seeds = bench::random_bytes(s.seed * signs, 77);
         Bytes before(s.sig * signs), after(s.sig * signs);
         const auto sign = [&](Bytes& out) {
-            l.variant(0, 0);
+            l.teams(0);
             check(opqc_sycl_slhdsa_memcpy(l.ctx, d_keys + s.pk * signs, seeds.data(), seeds.size()), "copy");
             check(opqc_sycl_slhdsa_keypair_derand(l.ctx, d_keys, d_sk, d_keys + s.pk * signs, signs), "keypair");
             check(opqc_sycl_slhdsa_sign_derand(l.ctx, d_made, l.d_msg, l.offsets(), ctxstr.data(), ctxstr.size(),
@@ -345,15 +341,10 @@ void check_set(const Set& s, int device) {
         };
         sign(before);
 
-        const auto cases_for = [&](unsigned variant) {
-            return max_batch == 1 && (variant & 1) == 0 ? std::min<std::size_t>(total, 64) : total;
-        };
-        if (opqc_sycl_slhdsa_set_experiment(l.ctx, 4) != -1 || opqc_sycl_slhdsa_set_experiment(nullptr, 0) != -1 ||
-            opqc_sycl_slhdsa_testing_set_verify_team(l.ctx, 129, 0) != -1 ||
+        if (opqc_sycl_slhdsa_testing_set_verify_team(l.ctx, 129, 0) != -1 ||
             opqc_sycl_slhdsa_testing_set_verify_team(l.ctx, 0, 257) != -1 ||
-            opqc_sycl_slhdsa_testing_set_verify_team(nullptr, 0, 0) != -1 ||
-            opqc_sycl_slhdsa_testing_set_initial_experiment(4) != -1)
-            check(-1, "a variant, team or work-group out of range is refused");
+            opqc_sycl_slhdsa_testing_set_verify_team(nullptr, 0, 0) != -1)
+            check(-1, "a team or work-group out of range is refused");
         struct Shape {
             unsigned team, group;   // 0: the backend's choice; the device's limit
         };
@@ -363,34 +354,31 @@ void check_set(const Set& s, int device) {
             if (opqc_sycl_slhdsa_testing_set_verify_team(l.ctx, 0, group) != 0) continue;   // more than the device allows
             for (const unsigned team : {0u, 3u, 16u, 128u}) shapes.push_back({team, group});
         }
-        for (unsigned variant = 0; variant <= 3; variant++) {
-            for (const Shape shape : shapes) {
-                const unsigned team = shape.team;
-                if ((team != 0 || shape.group != 0) && (variant & 2) == 0) continue;
-                l.variant(variant, team, shape.group);
-                const std::size_t batch = opqc_sycl_slhdsa_verify_batch(l.ctx), n = cases_for(variant);
-                launches_most = std::max(launches_most, (n + batch - 1) / batch);
-                check(opqc_sycl_slhdsa_verify(l.ctx, l.d_sig, l.d_msg, l.offsets(), ctxstr.data(), ctxstr.size(), l.d_pk,
-                                              l.status(), n),
+        for (const Shape shape : shapes) {
+            const unsigned team = shape.team;
+            l.teams(team, shape.group);
+            const std::size_t batch = opqc_sycl_slhdsa_verify_batch(l.ctx), n = total;
+            launches_most = std::max(launches_most, (n + batch - 1) / batch);
+            check(opqc_sycl_slhdsa_verify(l.ctx, l.d_sig, l.d_msg, l.offsets(), ctxstr.data(), ctxstr.size(), l.d_pk,
+                                          l.status(), n),
+                  "verify");
+            expect(l, expected, n, max_batch == 1 ? "one call, max_batch 1" : "one call", team, shape.group);
+            calls++;
+            if (max_batch == 1 || team > 1 || shape.group != 0) continue;
+            const std::size_t some = std::min<std::size_t>(cases.count, 300);
+            for (std::size_t off = 0; off < some; off += 37) {
+                const std::size_t m = std::min<std::size_t>(37, some - off);
+                check(opqc_sycl_slhdsa_verify(l.ctx, l.d_sig + off * s.sig, l.d_msg + off * MESSAGE_BYTES,
+                                              l.offsets(), ctxstr.data(), ctxstr.size(), l.d_pk + off * s.pk,
+                                              l.status() + off, m),
                       "verify");
-                expect(l, expected, n, max_batch == 1 ? "one call, max_batch 1" : "one call", variant, team, shape.group);
-                calls++;
-                if (max_batch == 1 || team > 1 || shape.group != 0) continue;
-                const std::size_t some = std::min<std::size_t>(cases.count, 300);
-                for (std::size_t off = 0; off < some; off += 37) {
-                    const std::size_t m = std::min<std::size_t>(37, some - off);
-                    check(opqc_sycl_slhdsa_verify(l.ctx, l.d_sig + off * s.sig, l.d_msg + off * MESSAGE_BYTES,
-                                                  l.offsets(), ctxstr.data(), ctxstr.size(), l.d_pk + off * s.pk,
-                                                  l.status() + off, m),
-                          "verify");
-                }
-                expect(l, expected, some, "calls of 37", variant, team);
-                check(opqc_sycl_slhdsa_verify_one_key(l.ctx, l.d_sig, l.d_msg, l.offsets(), ctxstr.data(),
-                                                      ctxstr.size(), l.d_pk, l.status(), one_key_count),
-                      "verify under one key");
-                expect(l, expected_one_key, one_key_count, "one key", variant, team);
-                calls += 2;
             }
+            expect(l, expected, some, "calls of 37", team);
+            check(opqc_sycl_slhdsa_verify_one_key(l.ctx, l.d_sig, l.d_msg, l.offsets(), ctxstr.data(),
+                                                  ctxstr.size(), l.d_pk, l.status(), one_key_count),
+                  "verify under one key");
+            expect(l, expected_one_key, one_key_count, "one key", team);
+            calls += 2;
         }
         sign(after);
         if (before != after) {
@@ -406,15 +394,12 @@ void check_set(const Set& s, int device) {
             l.cp(l.d_pk + i * s.pk, cases_ph.pk.data(), m * s.pk, true);
             l.cp(l.d_msg + i * MESSAGE_BYTES, cases_ph.msg.data(), m * MESSAGE_BYTES, true);
         }
-        for (unsigned variant = 0; variant <= 3; variant++) {
-            l.variant(variant, 0);
-            check(opqc_sycl_slhdsa_prehash_verify(l.ctx, l.d_sig, l.d_msg, ctxstr.data(), ctxstr.size(),
-                                                  OPENPQC_PREHASH_SHA2_256, l.d_pk, l.status(), cases_for(variant)),
-                  "prehash verify");
-            expect(l, expected_ph, cases_for(variant), max_batch == 1 ? "pre-hash, max_batch 1" : "pre-hash", variant,
-                   0);
-            calls++;
-        }
+        l.teams(0);
+        check(opqc_sycl_slhdsa_prehash_verify(l.ctx, l.d_sig, l.d_msg, ctxstr.data(), ctxstr.size(),
+                                              OPENPQC_PREHASH_SHA2_256, l.d_pk, l.status(), total),
+              "prehash verify");
+        expect(l, expected_ph, total, max_batch == 1 ? "pre-hash, max_batch 1" : "pre-hash", 0);
+        calls++;
     }
     std::printf("%s: %zu cases (%zu valid), %zu calls, up to %zu launches in a call: %s\n", s.name, cases.count, valid,
                 calls, launches_most, failures == 0 ? "the CPU library's verdicts" : "FAILED");
@@ -425,7 +410,7 @@ void check_set(const Set& s, int device) {
 
 struct Row {
     std::size_t n;
-    unsigned variant, team, team_used;
+    unsigned team, team_used;
     std::string mode;
     std::size_t lanes, verify_batch;
     std::size_t rounds = 0;
@@ -439,10 +424,10 @@ bool wanted(const std::string& list, const std::string& name) {
 
 unsigned mismatches = 0;   // of the whole run: the program then ends with status 1
 
-void bench_set(const Set& s, const std::vector<std::size_t>& sizes, const std::vector<std::size_t>& variants,
-               const std::vector<std::size_t>& teams, std::size_t max_batch, const std::vector<std::size_t>& lane_counts,
-               int passes, int trials, unsigned cool_to_c, int device, const std::string& modes,
-               const bench::GpuMonitor& mon, bool nvidia, const char* impl) {
+void bench_set(const Set& s, const std::vector<std::size_t>& sizes, const std::vector<std::size_t>& teams,
+               std::size_t max_batch, const std::vector<std::size_t>& lane_counts, int passes, int trials,
+               unsigned cool_to_c, int device, const std::string& modes, const bench::GpuMonitor& mon, bool nvidia,
+               const char* impl) {
     const std::size_t nmax = *std::max_element(sizes.begin(), sizes.end());
     const std::size_t most_lanes = *std::max_element(lane_counts.begin(), lane_counts.end());
     const bool copies = wanted(modes, "turn") || wanted(modes, "ordered");
@@ -515,52 +500,46 @@ void bench_set(const Set& s, const std::vector<std::size_t>& sizes, const std::v
     for (int pass = 0; pass < passes; pass++) {
         std::size_t r = 0;
         for (const std::size_t n : sizes) {
-            for (const std::size_t variant : variants) {
-                // the team sizes apply to the variants with teams; the others run once
-                const std::vector<std::size_t> one = {0};
-                for (const std::size_t team : (variant & 2) != 0 ? teams : one) {
-                    for (const char* mode : {"kernel", "turn", "ordered"}) {
-                        if (!wanted(modes, mode)) continue;
-                        for (const std::size_t L : lane_counts) {
-                            if (L > lanes.size() || (L > 1 && std::string(mode) == "kernel")) continue;
-                            for (std::size_t i = 0; i < L; i++)
-                                lanes[i]->variant(static_cast<unsigned>(variant), static_cast<unsigned>(team));
-                            if (pass == 0) {
-                                const std::size_t batch = opqc_sycl_slhdsa_verify_batch(lanes[0]->ctx);
-                                rows.push_back({n, static_cast<unsigned>(variant), static_cast<unsigned>(team),
-                                                opqc_sycl_slhdsa_verify_team(lanes[0]->ctx, std::min(n, batch)), mode, L,
-                                                batch, 0, {}, {}, 0, 0});
-                            }
-                            Row& row = rows[r++];
-                            mon.cool_down(cool_to_c);
-                            double w0 = bench::now(), once = 0;
-                            while (bench::now() - w0 < 0.3) {   // warm-up; the last call's time sets the rounds
-                                const double t0 = bench::now();
-                                run(n, mode, L, 1);
-                                once = bench::now() - t0;
-                            }
-                            row.rounds = static_cast<std::size_t>(
-                                    std::clamp(std::ceil(0.05 / std::max(once, 1e-6)), 1.0, 2000.0));
-                            for (int t = 0; t < trials; t++) {
-                                const double t0 = bench::now();
-                                run(n, mode, L, row.rounds);
-                                row.seconds_per_call.push_back((bench::now() - t0) /
-                                                               (static_cast<double>(row.rounds) * static_cast<double>(L)));
-                                row.clocks.push_back(nvidia ? mon.sm_clock_mhz() : 0u);
-                            }
-                            row.temp_c = nvidia ? mon.temperature_c() : 0u;
-                            for (std::size_t i = 0; i < L; i++) {
-                                const auto got = lanes[i]->verdicts(n);
-                                if (std::all_of(got.begin(), got.end(), [](std::int32_t v) { return v == 0; })) continue;
-                                std::fprintf(stderr, "# MISMATCH pass %d: n=%zu variant=%zu team=%zu %s, lane %zu: a "
-                                                     "verdict is not \"valid\"\n",
-                                             pass + 1, n, variant, team, mode, i);
-                                row.mismatches++;
-                                mismatches++;
-                            }
-                            std::fprintf(stderr, "# pass %d: n=%zu variant=%zu team=%zu %s lanes=%zu\n", pass + 1, n,
-                                         variant, team, mode, L);
+            for (const std::size_t team : teams) {
+                for (const char* mode : {"kernel", "turn", "ordered"}) {
+                    if (!wanted(modes, mode)) continue;
+                    for (const std::size_t L : lane_counts) {
+                        if (L > lanes.size() || (L > 1 && std::string(mode) == "kernel")) continue;
+                        for (std::size_t i = 0; i < L; i++) lanes[i]->teams(static_cast<unsigned>(team));
+                        if (pass == 0) {
+                            const std::size_t batch = opqc_sycl_slhdsa_verify_batch(lanes[0]->ctx);
+                            rows.push_back({n, static_cast<unsigned>(team),
+                                            opqc_sycl_slhdsa_verify_team(lanes[0]->ctx, std::min(n, batch)), mode, L,
+                                            batch, 0, {}, {}, 0, 0});
                         }
+                        Row& row = rows[r++];
+                        mon.cool_down(cool_to_c);
+                        double w0 = bench::now(), once = 0;
+                        while (bench::now() - w0 < 0.3) {   // warm-up; the last call's time sets the rounds
+                            const double t0 = bench::now();
+                            run(n, mode, L, 1);
+                            once = bench::now() - t0;
+                        }
+                        row.rounds = static_cast<std::size_t>(
+                                std::clamp(std::ceil(0.05 / std::max(once, 1e-6)), 1.0, 2000.0));
+                        for (int t = 0; t < trials; t++) {
+                            const double t0 = bench::now();
+                            run(n, mode, L, row.rounds);
+                            row.seconds_per_call.push_back((bench::now() - t0) /
+                                                           (static_cast<double>(row.rounds) * static_cast<double>(L)));
+                            row.clocks.push_back(nvidia ? mon.sm_clock_mhz() : 0u);
+                        }
+                        row.temp_c = nvidia ? mon.temperature_c() : 0u;
+                        for (std::size_t i = 0; i < L; i++) {
+                            const auto got = lanes[i]->verdicts(n);
+                            if (std::all_of(got.begin(), got.end(), [](std::int32_t v) { return v == 0; })) continue;
+                            std::fprintf(stderr, "# MISMATCH pass %d: n=%zu team=%zu %s, lane %zu: a "
+                                                 "verdict is not \"valid\"\n",
+                                         pass + 1, n, team, mode, i);
+                            row.mismatches++;
+                            mismatches++;
+                        }
+                        std::fprintf(stderr, "# pass %d: n=%zu team=%zu %s lanes=%zu\n", pass + 1, n, team, mode, L);
                     }
                 }
             }
@@ -570,8 +549,8 @@ void bench_set(const Set& s, const std::vector<std::size_t>& sizes, const std::v
         const auto st = bench::summarize(row.seconds_per_call);
         const double per_s = static_cast<double>(row.n) / st.median;
         const bool with_copies = row.mode != "kernel";
-        std::printf("%s,%d,verify,%s,%u,%u,%u,%zu,%zu,%zu,%zu,%zu,%.9g,%.9g,%.9g,%.6g,%zu,%zu,%.3f,%.0f,%u,%u\n", impl,
-                    s.id, row.mode.c_str(), row.variant, row.team, row.team_used, max_batch, row.verify_batch, row.lanes,
+        std::printf("%s,%d,verify,%s,%u,%u,%zu,%zu,%zu,%zu,%zu,%.9g,%.9g,%.9g,%.6g,%zu,%zu,%.3f,%.0f,%u,%u\n", impl,
+                    s.id, row.mode.c_str(), row.team, row.team_used, max_batch, row.verify_batch, row.lanes,
                     row.rounds, row.n, st.median, st.p10, st.p90, per_s, with_copies ? bytes_in : 0,
                     with_copies ? bytes_out : 0,
                     with_copies ? per_s * static_cast<double>(bytes_in + bytes_out) / 1e9 : 0.0,
@@ -615,17 +594,15 @@ int main(int argc, char** argv) {
     }
     const Set* s = find_set(argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 3);
     const auto sizes = bench::parse_list(argc > 2 ? argv[2] : "64,512,4096");
-    const auto variants = bench::parse_list(argc > 3 ? argv[3] : "0,3");
-    const auto teams = bench::parse_list(argc > 4 ? argv[4] : "0");
-    std::size_t max_batch = argc > 5 ? std::strtoull(argv[5], nullptr, 10) : 0;
-    const auto lane_counts = bench::parse_list(argc > 6 ? argv[6] : "1");
-    const int passes = argc > 7 ? std::atoi(argv[7]) : 2;
-    const int trials = argc > 8 ? std::atoi(argv[8]) : 5;
-    const unsigned cool_to_c = argc > 9 ? static_cast<unsigned>(std::atoi(argv[9])) : 0;
-    const int device = argc > 10 ? std::atoi(argv[10]) : -1;
-    const std::string modes = argc > 11 ? argv[11] : "kernel,turn,ordered";
-    const bool bad_list = sizes.empty() || variants.empty() || teams.empty() || lane_counts.empty() ||
-                          *std::max_element(variants.begin(), variants.end()) > 3 ||
+    const auto teams = bench::parse_list(argc > 3 ? argv[3] : "0");
+    std::size_t max_batch = argc > 4 ? std::strtoull(argv[4], nullptr, 10) : 0;
+    const auto lane_counts = bench::parse_list(argc > 5 ? argv[5] : "1");
+    const int passes = argc > 6 ? std::atoi(argv[6]) : 2;
+    const int trials = argc > 7 ? std::atoi(argv[7]) : 5;
+    const unsigned cool_to_c = argc > 8 ? static_cast<unsigned>(std::atoi(argv[8])) : 0;
+    const int device = argc > 9 ? std::atoi(argv[9]) : -1;
+    const std::string modes = argc > 10 ? argv[10] : "kernel,turn,ordered";
+    const bool bad_list = sizes.empty() || teams.empty() || lane_counts.empty() ||
                           *std::max_element(teams.begin(), teams.end()) > 128 ||
                           *std::min_element(sizes.begin(), sizes.end()) == 0 ||
                           *std::min_element(lane_counts.begin(), lane_counts.end()) == 0;
@@ -650,9 +627,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "# %s on %s\n", opqc_sycl_implementation(), name.c_str());
         opqc_sycl_slhdsa_destroy(probe);
     }
-    std::printf("impl,set,op,mode,variant,team,team_used,max_batch,verify_batch,lanes,rounds,batch,median_s,p10_s,p90_s,"
+    std::printf("impl,set,op,mode,team,team_used,max_batch,verify_batch,lanes,rounds,batch,median_s,p10_s,p90_s,"
                 "ops_per_s,bytes_in,bytes_out,bus_gb_s,sm_mhz,temp_c,mismatches\n");
-    bench_set(*s, sizes, variants, teams, max_batch, lane_counts, passes, trials, nvidia ? cool_to_c : 0, device, modes,
+    bench_set(*s, sizes, teams, max_batch, lane_counts, passes, trials, nvidia ? cool_to_c : 0, device, modes,
               mon, nvidia, impl.c_str());
     if (mismatches > 0) std::fprintf(stderr, "%u rows left verdicts that are not \"valid\"\n", mismatches);
     return mismatches > 0 ? 1 : 0;
